@@ -1,26 +1,26 @@
 import { ApiKeyService, Scope } from './api_keys_service_accounts_typescript';
 import Redis from 'ioredis';
-import { jest } from '@jest/globals';
 
 describe('API Key Service', () => {
   let service: ApiKeyService;
-  let redisMock: Redis.Redis;
 
   beforeAll(async () => {
-    redisMock = new Redis();
-    jest.spyOn(redisMock, 'incr').mockImplementation(async (key: string) => {
-      const val = await redisMock.get(key);
-      const num = val ? parseInt(val, 10) : 0;
-      await redisMock.set(key, (num + 1).toString());
-      return num + 1;
-    });
-    jest.spyOn(redisMock, 'expire').mockImplementation(async () => 0);
+    const counts = new Map<string, number>();
+    const redisMock = {
+      incr: async (key: string) => {
+        const next = (counts.get(key) ?? 0) + 1;
+        counts.set(key, next);
+        return next;
+      },
+      expire: async () => 1,
+    } as unknown as Redis.Redis;
     service = new ApiKeyService();
-    await service.init(':memory:');
+    await service.init(':memory:', { lazyConnect: true });
     service.redis = redisMock;
   });
 
   afterAll(async () => {
+    await service.db.close();
   });
 
   const userId = 'user-123';
@@ -67,7 +67,7 @@ describe('API Key Service', () => {
     ).rejects.toMatchObject({ status: 401 });
   });
 
-  test('Rate limit: 1001st request in hour returns 429', async () => {
+  test('Rate limit: 3rd request in hour returns 429', async () => {
     const { key } = await service.createApiKey({
       user_id: userId,
       name: 'Rate Limit Test',
