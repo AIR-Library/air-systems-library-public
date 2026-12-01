@@ -216,6 +216,17 @@ export class ApiKeyService {
       oldKeyRow.expires_at,
       created_at
     );
+    await this.db.run(
+      `UPDATE api_keys
+       SET expires_at = CASE
+         WHEN expires_at IS NULL OR expires_at > ? THEN ?
+         ELSE expires_at
+       END
+       WHERE id = ?`,
+      grace_period_ends_at,
+      grace_period_ends_at,
+      api_key_id
+    );
     return {
       new_key,
       old_key_revoked_at: old_revoked_at,
