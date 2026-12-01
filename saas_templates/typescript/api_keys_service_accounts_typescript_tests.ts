@@ -114,13 +114,20 @@ describe('API Key Service', () => {
     });
     const rotation = await service.rotateApiKey(api_key_id);
     const newKey = rotation.new_key;
-    // Old key still works within grace period
-    await service.validateApiKey(oldKey, '/deployments', 'GET', 'read:deployments');
-    // Simulate grace period expiry
-    await service.db.run(
-      `UPDATE api_keys SET is_active = 0 WHERE id = ?`,
+    const oldRow = await service.db.get(
+      `SELECT expires_at FROM api_keys WHERE id = ?`,
       api_key_id
     );
+    expect(oldRow.expires_at).toBe(rotation.grace_period_ends_at);
+    // Old key still works within grace period
+    await service.validateApiKey(oldKey, '/deployments', 'GET', 'read:deployments');
+    // Simulate grace period expiry and let the expiry job retire the old row.
+    await service.db.run(
+      `UPDATE api_keys SET expires_at = ? WHERE id = ?`,
+      new Date(FIXED_NOW.getTime() - 1000).toISOString(),
+      api_key_id
+    );
+    await service.runExpiryJob();
     await expect(
       service.validateApiKey(oldKey, '/deployments', 'GET', 'read:deployments')
     ).rejects.toMatchObject({ status: 401 });
@@ -152,6 +159,22 @@ describe('API Key Service', () => {
   });
 
   // KEYS-07
+  test('Rotate: an earlier expiry is not extended to the grace deadline', async () => {
+    const originalExpiry = new Date(FIXED_NOW.getTime() + 60 * 60 * 1000).toISOString();
+    const { api_key_id } = await service.createApiKey({
+      user_id: userId,
+      name: 'Earlier Expiry Rotate Test',
+      scopes,
+      expires_at: originalExpiry,
+    });
+    await service.rotateApiKey(api_key_id);
+    const oldRow = await service.db.get(
+      `SELECT expires_at FROM api_keys WHERE id = ?`,
+      api_key_id
+    );
+    expect(oldRow.expires_at).toBe(originalExpiry);
+  });
+
   test('Expired key: after expires_at, request returns 401', async () => {
     const { key } = await service.createApiKey({
       user_id: userId,
