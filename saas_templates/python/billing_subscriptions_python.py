@@ -1,3 +1,8 @@
+# Repaired 2026-11-03: uses the stripe package's current error classes and timezone-aware UTC times
+#   (datetime.utcnow is deprecated).
+# Why: the suite failed on CI (it was listed in ci/baseline.json). Fixed by a free model from a
+# continuity handoff, then reviewed by Claude. 2026-11-03, session c6ee9a72.
+# Touches: Stripe API (mocked in tests), SQLite.
 import os
 import json
 import time
@@ -6,6 +11,7 @@ import sqlite3
 from typing import Any, Dict, Optional
 
 import stripe
+from stripe import SignatureVerificationError, StripeError
 
 # Stripe configuration
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY", "")
@@ -63,7 +69,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 """
 
 def iso_now() -> str:
-    return datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    return datetime.datetime.now(datetime.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 class Database:
     def __init__(self, db_path: str = ":memory:"):
@@ -107,7 +113,7 @@ class BillingSystem:
                 customer=customer_id,
                 items=[{"price": PRICE_IDS[tier]}],
             )
-        except stripe.error.StripeError as e:
+        except StripeError as e:
             return {"error": "stripe_error", "message": str(e)}
 
         created_at = iso_now()
@@ -134,9 +140,9 @@ class BillingSystem:
                 "stripe_sub_id": stripe_sub.id,
             },
         )
-        next_billing_date = datetime.datetime.utcfromtimestamp(
-            stripe_sub.current_period_end
-        ).isoformat() + "Z"
+        next_billing_date = datetime.datetime.fromtimestamp(
+            stripe_sub.current_period_end, datetime.UTC
+        ).isoformat().replace("+00:00", "Z")
 
         return {
             "success": True,
@@ -147,6 +153,16 @@ class BillingSystem:
         }
 
     def change_plan(self, subscription_id: str, new_tier: str) -> Dict[str, Any]:
+        """Move a subscription to another tier by replacing the price on its one existing item.
+
+        In: the Stripe subscription id and the new tier. Out: {success, subscription_id, old_tier, new_tier,
+        effective_date, proration_credit}, or {error: "invalid_tier"} (400), {error: "subscription_not_found"},
+        {error: "subscription_item_ambiguous"} (409, the subscription does not have exactly one item) or
+        {error: "stripe_error"}. invalid_tier and subscription_item_ambiguous are both decided before any update.
+        Why: BILL-03 as amended 2026-11-10 after review on PR 19: an update with a bare {price} makes Stripe ADD a
+        second item and bill both plans, so the update names the current item id. 2026-11-10,
+        session_012zDydZCZ4AChqhEZ4oVtaP. Touches: Stripe (retrieve + update; money), SQLite (subscriptions,
+        audit_log)."""
         if new_tier not in PRICE_IDS:
             return {"error": "invalid_tier", "message": f"Tier '{new_tier}' is not valid."}
 
@@ -159,12 +175,21 @@ class BillingSystem:
 
         old_tier, old_status = sub_record
         try:
+            current = stripe.Subscription.retrieve(subscription_id)
+        except StripeError as e:
+            return {"error": "stripe_error", "message": str(e)}
+        items = current["items"]["data"]
+        if len(items) != 1:
+            return {"error": "subscription_item_ambiguous",
+                    "message": "The subscription does not have exactly one item; change it by hand."}
+        current_item_id = items[0]["id"]
+        try:
             stripe_sub = stripe.Subscription.modify(
                 subscription_id,
-                items=[{"price": PRICE_IDS[new_tier]}],
+                items=[{"id": current_item_id, "price": PRICE_IDS[new_tier]}],
                 proration_behavior="create_prorations",
             )
-        except stripe.error.StripeError as e:
+        except StripeError as e:
             return {"error": "stripe_error", "message": str(e)}
 
         proration_credit = 0
@@ -192,9 +217,9 @@ class BillingSystem:
                 "proration_credits": proration_credit,
             },
         )
-        effective_date = datetime.datetime.utcfromtimestamp(
-            stripe_sub.current_period_start
-        ).isoformat() + "Z"
+        effective_date = datetime.datetime.fromtimestamp(
+            stripe_sub.current_period_start, datetime.UTC
+        ).isoformat().replace("+00:00", "Z")
 
         return {
             "success": True,
@@ -240,6 +265,14 @@ class BillingSystem:
         }
 
     def handle_stripe_webhook(self, payload: str, sig_header: str) -> Dict[str, Any]:
+        """Verify Stripe's signature, then record and apply the event once (BILL-06..10).
+
+        In: the raw payload and the Stripe-Signature header. Out: {received: true}, or {error, message} for a
+        refusal; a bad signature is {error: "invalid_signature", status: 400, message}.
+        [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] Phase B.3 (BILL-09 as amended): a bad signature answers HTTP
+        400, Stripe's documented answer and the same as stripe_webhook_entitlements (it was 403); the answer now
+        carries that status. Touches: STRIPE_WEBHOOK_SECRET (environment), the Stripe SDK's signature check, the
+        database (events, invoices, subscriptions), the audit log."""
         webhook_secret = os.getenv("STRIPE_WEBHOOK_SECRET", "")
         if not webhook_secret:
             return {"error": "missing_webhook_secret", "message": "Webhook secret not configured."}
@@ -248,8 +281,8 @@ class BillingSystem:
             event = stripe.Webhook.construct_event(
                 payload, sig_header, webhook_secret
             )
-        except stripe.error.SignatureVerificationError:
-            return {"error": "invalid_signature", "message": "Invalid signature."}
+        except SignatureVerificationError:
+            return {"error": "invalid_signature", "status": 400, "message": "Invalid signature."}
         except Exception as e:
             return {"error": "invalid_payload", "message": str(e)}
 

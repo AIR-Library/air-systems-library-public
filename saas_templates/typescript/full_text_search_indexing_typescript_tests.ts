@@ -1,12 +1,18 @@
+/**
+ * Full-text search & indexing tests, one jest test per check, run in order against one shared service.
+ * Why: this file was a hand-written runner (runTests) that the library's runner counted as 0 framework tests.
+ * Converted to jest 2026-11-10, session session_012zDydZCZ4AChqhEZ4oVtaP: every check, message and budget is kept
+ * (100 ms real-time, 200 ms search over 1,000,000 documents); each numbered block is now its own test.
+ * Touches: process memory only.
+ */
+import { describe, test } from '@jest/globals';
 import { FullTextSearchService, tokenize, parseQuery } from './full_text_search_indexing_typescript';
 
-async function runTests() {
+describe("Full-Text Search & Indexing", () => {
   const searchService = new FullTextSearchService();
 
-  console.log("Starting Full-Text Search & Indexing Tests...");
-
-  // Test 1: Index user, search finds it
-  {
+  // SEARCH-01
+  test("Test 1: Index user, search finds it", async () => {
     searchService.clear();
     const indexRes = await searchService.indexDocument({
       document_type: 'user',
@@ -29,10 +35,10 @@ async function runTests() {
       throw new Error(`Test 1 Failed: Expected 1 result with ID 123, got total ${searchRes.total}`);
     }
     console.log("✓ Test 1 Passed: Index user, search finds it");
-  }
+  });
 
-  // Test 2: Index deployment, query works
-  {
+  // SEARCH-02
+  test("Test 2: Index deployment, query works", async () => {
     await searchService.indexDocument({
       document_type: 'deployment',
       document_id: 'dep-999',
@@ -48,20 +54,25 @@ async function runTests() {
       throw new Error(`Test 2 Failed: Expected deployment dep-999, got total ${searchRes.total}`);
     }
     console.log("✓ Test 2 Passed: Index deployment, query works");
-  }
+  });
 
-  // Test 3: Partial match: "stri" finds "stripe"
-  {
+  // SEARCH-03
+  test("Test 3: Partial match: 'stri' finds 'stripe'", async () => {
     const searchRes = await searchService.search({ q: 'stri' });
     const found = searchRes.results.some(r => r.document_id === 'dep-999');
     if (!found) {
       throw new Error("Test 3 Failed: Partial match 'stri' did not find 'stripe' deployment");
     }
+    // 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP: SEARCH-03 amendment: a term matches a word only from its start.
+    const inner = await searchService.search({ q: 'ripe' });
+    if (inner.results.some(r => r.document_id === 'dep-999')) {
+      throw new Error("Test 3 Failed: 'ripe' must not find 'stripe' (only prefixes match)");
+    }
     console.log("✓ Test 3 Passed: Partial match: 'stri' finds 'stripe'");
-  }
+  });
 
-  // Test 4: Filters: tier:team returns only team tier
-  {
+  // SEARCH-04
+  test("Test 4: Filters: tier:team returns only team tier", async () => {
     await searchService.indexDocument({
       document_type: 'user',
       document_id: 124,
@@ -79,10 +90,10 @@ async function runTests() {
       throw new Error(`Test 4 Failed: Expected only team tier user (123), got total ${searchRes.total}`);
     }
     console.log("✓ Test 4 Passed: Filters: tier:team returns only team tier");
-  }
+  });
 
-  // Test 5: Facets: shows count per status
-  {
+  // SEARCH-05
+  test("Test 5: Facets: shows count per status", async () => {
     await searchService.indexDocument({
       document_type: 'deployment',
       document_id: 'dep-100',
@@ -111,20 +122,20 @@ async function runTests() {
       throw new Error(`Test 5 Failed: Incorrect tier facet counts: ${JSON.stringify(tierFacets)}`);
     }
     console.log("✓ Test 5 Passed: Facets: shows count per status");
-  }
+  });
 
-  // Test 6: Unindex: document no longer found after delete
-  {
+  // SEARCH-06
+  test("Test 6: Unindex: document no longer found after delete", async () => {
     await searchService.unindexDocument('deployment', 'dep-101');
     const searchRes = await searchService.search({ q: 'archived' });
     if (searchRes.total !== 0) {
       throw new Error("Test 6 Failed: Unindexed document was still found in search");
     }
     console.log("✓ Test 6 Passed: Unindex: document no longer found after delete");
-  }
+  });
 
-  // Test 7: Real-time: index updated within 100ms of create
-  {
+  // SEARCH-07
+  test("Test 7: Real-time: index updated within 100ms of create", async () => {
     const startTime = Date.now();
     await searchService.indexDocument({
       document_type: 'user',
@@ -142,10 +153,10 @@ async function runTests() {
       throw new Error(`Test 7 Failed: Indexing and searching took too long: ${duration}ms`);
     }
     console.log(`✓ Test 7 Passed: Real-time: index updated within 100ms of create (${duration}ms)`);
-  }
+  });
 
-  // Test 8: Performance: 1M documents, search returns <200ms
-  {
+  // SEARCH-08
+  test("Test 8: Performance: 1M documents, search returns <200ms", async () => {
     searchService.clear();
     console.log("Generating 1,000,000 lightweight documents for performance test...");
     
@@ -183,11 +194,21 @@ async function runTests() {
       throw new Error("Test 8 Failed: Search returned 0 results, expected matches");
     }
     console.log(`✓ Test 8 Passed: Performance: 1M documents, search returns <200ms (${searchDuration}ms)`);
-  }
+  });
 
-  // Test 9: Relevance: exact match ranks higher than partial
-  {
+  // SEARCH-09
+  // 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP: rewritten for the SEARCH-09 amendment. The "partial" document was
+  // "stripe-integration-long-name"; words are now runs of letters and digits, so it contains the exact word
+  // "stripe" and rightly ties. The prefix case is now "striped", and the test also checks that equal scores keep
+  // insertion order.
+  test("Test 9: Relevance: exact word ranks above prefix; equal scores keep insertion order", async () => {
     searchService.clear();
+    await searchService.indexDocument({
+      document_type: 'deployment',
+      document_id: 'dep-prefix',
+      content: 'striped banner',
+      metadata: { tier: 'team' }
+    });
     await searchService.indexDocument({
       document_type: 'deployment',
       document_id: 'dep-exact',
@@ -196,25 +217,47 @@ async function runTests() {
     });
     await searchService.indexDocument({
       document_type: 'deployment',
-      document_id: 'dep-partial',
+      document_id: 'dep-exact-2',
       content: 'stripe-integration-long-name',
       metadata: { tier: 'team' }
     });
 
     const searchRes = await searchService.search({ q: 'stripe' });
-    if (searchRes.results[0].document_id !== 'dep-exact') {
-      throw new Error("Test 9 Failed: Exact match did not rank higher than partial match");
+    const ids = searchRes.results.map(r => r.document_id);
+    if (JSON.stringify(ids) !== JSON.stringify(['dep-exact', 'dep-exact-2', 'dep-prefix'])) {
+      throw new Error(`Test 9 Failed: expected exact words first in insertion order, then the prefix match; got ${ids}`);
     }
-    if (searchRes.results[0].relevance <= searchRes.results[1].relevance) {
-      throw new Error("Test 9 Failed: Exact match relevance score should be strictly greater than partial match");
+    if (searchRes.results[0].relevance !== searchRes.results[1].relevance) {
+      throw new Error("Test 9 Failed: two exact matches should score the same");
     }
-    console.log("✓ Test 9 Passed: Relevance: exact match ranks higher than partial");
-  }
+    if (searchRes.results[1].relevance <= searchRes.results[2].relevance) {
+      throw new Error("Test 9 Failed: Exact match relevance score should be strictly greater than prefix match");
+    }
+    console.log("✓ Test 9 Passed: Relevance: exact word ranks above prefix; ties keep insertion order");
+  });
 
-  console.log("All Full-Text Search & Indexing Tests Passed Successfully!");
-}
-
-runTests().catch(err => {
-  console.error("Test Suite Failed:", err);
-  process.exit(1);
+  /**
+   * SEARCH-03: the word rules from the amended spec: words are runs of Unicode letters and digits ("café" is one
+   * word, "john@example.com" is three), lower-cased, no stop words ("the" is searchable), and several terms must all
+   * match. In: a fresh service. Out: throws on failure. Why: SEARCH-03 amendment 2026-11-10.
+   * 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches: process memory only.
+   */
+  // SEARCH-03
+  test("Words are Unicode letter/digit runs, lower-cased, with no stop words; all terms must match", async () => {
+    const svc = new FullTextSearchService();
+    if (JSON.stringify(tokenize('Café, JOHN@Example.com the 2026!')) !==
+        JSON.stringify(['café', 'john', 'example', 'com', 'the', '2026'])) {
+      throw new Error(`tokenize gave ${JSON.stringify(tokenize('Café, JOHN@Example.com the 2026!'))}`);
+    }
+    await svc.indexDocument({ document_type: 'user', document_id: 1, content: 'The Café owner', metadata: {} });
+    await svc.indexDocument({ document_type: 'user', document_id: 2, content: 'cafeteria staff', metadata: {} });
+    const cafe = await svc.search({ q: 'CAFÉ' });
+    if (cafe.total !== 1 || cafe.results[0].document_id !== 1) throw new Error("'CAFÉ' should find only document 1");
+    const caf = await svc.search({ q: 'caf' });
+    if (caf.total !== 2) throw new Error("'caf' is a prefix of both 'café' and 'cafeteria'");
+    const the = await svc.search({ q: 'the' });
+    if (the.total !== 1) throw new Error("'the' is an ordinary word now");
+    const both = await svc.search({ q: 'cafeteria owner' });
+    if (both.total !== 0) throw new Error("several terms must all match one document");
+  });
 });

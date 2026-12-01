@@ -13,26 +13,46 @@ namespace TrialAbusePrevention
     {
         public GateDecision Decision { get; set; }
         public string Reason { get; set; }
+        /// <summary>
+        /// The spec's error code for a FAIL where the gate names one (null otherwise), e.g. "user_not_found" or
+        /// "trial_ended_no_payment_cannot_retry" from trial_payment_timing. Added 2026-11-10,
+        /// session_012zDydZCZ4AChqhEZ4oVtaP (Phase B.2: an unknown user is FAIL {error: "user_not_found"}). Touches: nothing.
+        /// </summary>
+        public string Error { get; set; }
         public int? RetryAfterSeconds { get; set; }
         public string ChallengeType { get; set; } // For CHALLENGE: "captcha" or "email_confirm"
     }
 
     public class TrialAbusePreventionService
     {
-        private readonly TrialAbusePreventionDbContext _dbContext;
+        private readonly TrialAbusePreventionDbContext _context;
         private readonly ILogger<TrialAbusePreventionService> _logger;
-        private const int TrialDays = 14; // Example trial duration, should be configurable
+        private readonly Func<DateTime> _clock;
+        private readonly int _trialDays;
 
-        public TrialAbusePreventionService(TrialAbusePreventionDbContext dbContext, ILogger<TrialAbusePreventionService> logger)
+        /// <summary>
+        /// Builds the service. In: the database, a logger, an optional clock returning UTC now (default
+        /// DateTime.UtcNow) and the trial length in days (configuration, default 14).
+        /// Changed 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP (TRIAL-10/11/15 amendment): trial_days was a constant and
+        /// time came from the wall clock, so the payment-timing boundaries could not be tested exactly. Touches nothing.
+        /// </summary>
+        public TrialAbusePreventionService(TrialAbusePreventionDbContext context, ILogger<TrialAbusePreventionService> logger,
+            Func<DateTime> clock = null, int trialDays = 14)
         {
-            _dbContext = dbContext;
+            _context = context;
             _logger = logger;
+            _clock = clock ?? (() => DateTime.UtcNow);
+            _trialDays = trialDays;
         }
 
+        /// <summary>
+        /// Gate: counts completed or charged-back trials for this e-mail. Output: Pass/Challenge/Fail with a reason.
+        /// The log line carries no e-mail address (personal data). Touches: reads the ledger. Reviewed in PR 18 (2026-11-09, session 04ec72ff).
+        /// </summary>
         public async Task<GateCheckResult> CheckEmailTrialHistory(string email)
         {
-            var priorCount = await _dbContext.TrialAbuseLedgers
-                .CountAsync(l => l.Email == email && 
+            var priorCount = await _context.TrialAbuseLedgers
+                .CountAsync(l => l.Email == email &&
                                  (l.SubscriptionStatus == "completed" || l.SubscriptionStatus == "chargebacked"));
 
             GateDecision decision;
@@ -41,20 +61,21 @@ namespace TrialAbusePrevention
             else decision = GateDecision.Fail;
 
             var reason = $"Email {email} has {priorCount} prior trial(s)";
-            _logger.LogInformation("Gate check: email_trial_history, email={Email}, prior_count={PriorCount}, decision={Decision}", 
-                email, priorCount, decision);
+            // The address stays out of the log: it is personal data, and the count and decision are what an operator needs.
+            // Code scanning alert cs/exposure-of-sensitive-information, 2026-11-05, session f3daac6e.
+            _logger.LogInformation("Gate check: email_trial_history, prior_count={PriorCount}, decision={Decision}",
+                priorCount, decision);
 
-            return new GateCheckResult
-            {
-                Decision = decision,
-                Reason = reason
-            };
+            return new GateCheckResult { Decision = decision, Reason = reason };
         }
 
+        /// <summary>
+        /// Gate: counts prior completed or charged-back trials on this payment method. Touches: reads the ledger. Reviewed in PR 18 (2026-11-09, session 04ec72ff).
+        /// </summary>
         public async Task<GateCheckResult> CheckPaymentMethodHistory(string stripePaymentMethodId)
         {
-            var priorCount = await _dbContext.TrialAbuseLedgers
-                .CountAsync(l => l.StripePaymentMethodId == stripePaymentMethodId && 
+            var priorCount = await _context.TrialAbuseLedgers
+                .CountAsync(l => l.StripePaymentMethodId == stripePaymentMethodId &&
                                  (l.SubscriptionStatus == "completed" || l.SubscriptionStatus == "chargebacked"));
 
             GateDecision decision;
@@ -63,21 +84,21 @@ namespace TrialAbusePrevention
             else decision = GateDecision.Fail;
 
             var reason = $"Payment method {stripePaymentMethodId} used in {priorCount} prior trial(s)";
-            _logger.LogInformation("Gate check: payment_method_history, payment_id={PaymentId}, prior_count={PriorCount}, decision={Decision}", 
+            _logger.LogInformation("Gate check: payment_method_history, payment_id={PaymentId}, prior_count={PriorCount}, decision={Decision}",
                 stripePaymentMethodId, priorCount, decision);
 
-            return new GateCheckResult
-            {
-                Decision = decision,
-                Reason = reason
-            };
+            return new GateCheckResult { Decision = decision, Reason = reason };
         }
 
+        /// <summary>
+        /// Gate: counts signups from this IP in the last 24 hours. Touches: reads signups. Reviewed in PR 18 (2026-11-09, session 04ec72ff).
+        /// </summary>
         public async Task<GateCheckResult> CheckIpSignupRateLimit(string ip)
         {
-            var count = await _dbContext.Signups
-                .CountAsync(s => s.Ip == ip && 
-                                 s.CreatedAt >= DateTime.UtcNow.AddHours(-24));
+            var since = _clock().AddHours(-24); // injected clock (2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP)
+            var count = await _context.Signups
+                .CountAsync(s => s.Ip == ip &&
+                                 s.CreatedAt >= since);
 
             GateDecision decision;
             if (count < 5) decision = GateDecision.Pass;
@@ -85,7 +106,7 @@ namespace TrialAbusePrevention
             else decision = GateDecision.Fail;
 
             var reason = $"IP {ip} has {count} signup(s) in last 24 hours";
-            _logger.LogInformation("Gate check: ip_signup_rate_limit, ip={Ip}, count={Count}, decision={Decision}", 
+            _logger.LogInformation("Gate check: ip_signup_rate_limit, ip={Ip}, count={Count}, decision={Decision}",
                 ip, count, decision);
 
             return new GateCheckResult
@@ -96,88 +117,115 @@ namespace TrialAbusePrevention
             };
         }
 
+        /// <summary>
+        /// Gate 4, device_fingerprint (TRIAL-08/09/14, amended 2026-11-10).
+        /// In: the device traits and the user being checked (null when not yet known). device_hash = SHA-256 of
+        /// "user_agent|screen_resolution|timezone|browser_language". count = distinct OTHER users with this device
+        /// (null-safe: with no user id every user counts). Decision, in this order: FAIL if count &gt;= 5; PASS if
+        /// count &lt; 2; PASS if this user already has a row for the device; CHALLENGE otherwise. The device row is
+        /// written AFTER the decision and only for PASS or CHALLENGE (and only once per user), so a device farm keeps
+        /// failing. Out: the decision and a reason.
+        /// Changed 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP: counted every user including this one, let a known
+        /// device pass even at 5+, overlapped CHALLENGE and FAIL at 5, and never recorded a row.
+        /// Touches: device_fingerprints (read, and one insert on PASS/CHALLENGE).
+        /// </summary>
         public async Task<GateCheckResult> CheckDeviceFingerprint(string userAgent, string screenResolution, string timezone, string browserLanguage, string userId = null)
         {
             var device = $"{userAgent}|{screenResolution}|{timezone}|{browserLanguage}";
             var deviceHash = ComputeSha256Hash(device);
 
-            var matchingUsers = await _dbContext.DeviceFingerprints
-                .Where(df => df.DeviceHash == deviceHash)
+            var otherUsers = await _context.DeviceFingerprints
+                .Where(df => df.DeviceHash == deviceHash && (userId == null || df.UserId != userId))
                 .Select(df => df.UserId)
                 .Distinct()
                 .CountAsync();
 
-            bool matchesKnownDevice = false;
-            if (!string.IsNullOrEmpty(userId))
-            {
-                matchesKnownDevice = await _dbContext.DeviceFingerprints
-                    .AnyAsync(df => df.DeviceHash == deviceHash && df.UserId == userId);
-            }
+            var knownDevice = !string.IsNullOrEmpty(userId) && await _context.DeviceFingerprints
+                .AnyAsync(df => df.DeviceHash == deviceHash && df.UserId == userId);
 
             GateDecision decision;
-            if (matchingUsers < 2 || matchesKnownDevice) decision = GateDecision.Pass;
-            else if (matchingUsers <= 5) decision = GateDecision.Challenge;
-            else decision = GateDecision.Fail;
+            if (otherUsers >= 5) decision = GateDecision.Fail;
+            else if (otherUsers < 2) decision = GateDecision.Pass;
+            else if (knownDevice) decision = GateDecision.Pass;
+            else decision = GateDecision.Challenge;
 
-            var reason = $"Device hash {deviceHash} matches {matchingUsers} user(s)";
-            _logger.LogInformation("Gate check: device_fingerprint, device_hash={DeviceHash}, matching_users={MatchingUsers}, decision={Decision}", 
-                deviceHash, matchingUsers, decision);
-
-            return new GateCheckResult
+            if (decision != GateDecision.Fail && !string.IsNullOrEmpty(userId) && !knownDevice)
             {
-                Decision = decision,
-                Reason = reason
-            };
+                _context.DeviceFingerprints.Add(new DeviceFingerprint
+                {
+                    UserId = userId,
+                    DeviceHash = deviceHash,
+                    UserAgent = userAgent ?? "",
+                    ScreenResolution = screenResolution ?? "",
+                    Timezone = timezone ?? "",
+                    BrowserLanguage = browserLanguage ?? "",
+                    CreatedAt = _clock()
+                });
+                await _context.SaveChangesAsync();
+            }
+
+            var reason = $"Device hash {deviceHash} matches {otherUsers} user(s) other than this one";
+            _logger.LogInformation("Gate check: device_fingerprint, device_hash={DeviceHash}, matching_users={MatchingUsers}, decision={Decision}",
+                deviceHash, otherUsers, decision);
+
+            return new GateCheckResult { Decision = decision, Reason = reason };
         }
 
+        /// <summary>
+        /// Gate 5, trial_payment_timing (TRIAL-10/11/15, amended 2026-11-10), judged when a payment method is being added
+        /// (the payment date is now). trial_end = created_at + trial_days; days_after_trial = floor((now - trial_end) in
+        /// days), rounding toward negative infinity (negative while the trial runs); earlier_payment = the ledger already
+        /// has a payment_added_date for this user. PASS if days_after_trial &lt; 5; FAIL if &gt;= 90 and no earlier
+        /// payment; CHALLENGE otherwise. A user with no users row is FAIL with Error "user_not_found" (fail closed); a
+        /// user with no ledger row is judged from users.created_at with no earlier payment. A timing FAIL carries Error
+        /// "trial_ended_no_payment_cannot_retry".
+        /// In: the user id. Out: the decision, a reason ("days_after_trial=N, earlier_payment=true|false") and, on FAIL,
+        /// the error code.
+        /// Rewritten 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP: the old rules defaulted to PASS for most cases and
+        /// truncated days. Changed the same day (Phase B.2): the error codes. Touches: reads users and the ledger.
+        /// </summary>
         public async Task<GateCheckResult> CheckTrialPaymentTiming(string userId)
         {
-            var user = await _dbContext.Users.FindAsync(userId);
+            var user = await _context.Users.FindAsync(userId);
             if (user == null)
             {
-                var reason = $"User {userId} not found";
-                _logger.LogWarning("Gate check: trial_payment_timing, user_id={UserId}, reason={Reason}", userId, reason);
-                return new GateCheckResult { Decision = GateDecision.Fail, Reason = reason };
+                var notFoundReason = $"User {userId} not found";
+                _logger.LogWarning("Gate check: trial_payment_timing, user_id={UserId}, reason={Reason}", userId, notFoundReason);
+                return new GateCheckResult { Decision = GateDecision.Fail, Reason = notFoundReason, Error = "user_not_found" };
             }
 
-            var trialStartDate = user.CreatedAt;
-            var now = DateTime.Utcnow;
-            var daysElapsed = (now - trialStartDate).Days;
-            var paymentAddedDate = await _dbContext.TrialAbuseLedgers
-                .Where(l => l.UserId == userId)
-                .Select(l => l.PaymentAddedDate)
-                .OrderByDescending(d => d)
-                .FirstOrDefaultAsync();
+            var trialEnd = user.CreatedAt.AddDays(_trialDays);
+            var daysAfterTrial = (long)Math.Floor((_clock() - trialEnd).TotalDays);
+            var earlierPayment = await _context.TrialAbuseLedgers
+                .AnyAsync(l => l.UserId == userId && l.PaymentAddedDate != null);
 
             GateDecision decision;
-            if (daysElapsed < TrialDays + 5 && paymentAddedDate > trialStartDate)
-                decision = GateDecision.Pass;
-            else if (daysElapsed > TrialDays + 30 && paymentAddedDate > trialStartDate.AddDays(TrialDays))
-                decision = GateDecision.Challenge;
-            else if (daysElapsed > TrialDays && paymentAddedDate == null && now > trialStartDate.AddDays(TrialDays + 90))
-                decision = GateDecision.Fail;
-            else
-                decision = GateDecision.Pass; // Default to pass if none of the above conditions match
+            if (daysAfterTrial < 5) decision = GateDecision.Pass;
+            else if (daysAfterTrial >= 90 && !earlierPayment) decision = GateDecision.Fail;
+            else decision = GateDecision.Challenge;
 
-            var reason = $"Trial started {daysElapsed} days ago, payment added { (paymentAddedDate.HasValue ? ((now - paymentAddedDate.Value).Days.ToString() + " days ago") : "never") }";
-            _logger.LogInformation("Gate check: trial_payment_timing, user_id={UserId}, trial_duration={TrialDuration}, payment_delay={PaymentDelay}, decision={Decision}", 
-                userId, daysElapsed, paymentAddedDate.HasValue ? (now - paymentAddedDate.Value).Days : (int?)null, decision);
+            var reason = $"days_after_trial={daysAfterTrial}, earlier_payment={(earlierPayment ? "true" : "false")}";
+            _logger.LogInformation("Gate check: trial_payment_timing, user_id={UserId}, trial_duration={TrialDuration}, payment_delay={PaymentDelay}, decision={Decision}",
+                userId, _trialDays, daysAfterTrial, decision);
 
             return new GateCheckResult
             {
-                Decision = decision,
-                Reason = reason
+                Decision = decision, Reason = reason,
+                Error = decision == GateDecision.Fail ? "trial_ended_no_payment_cannot_retry" : null
             };
         }
 
+        /// <summary>
+        /// Gate: counts Stripe chargeback events and charged-back refunds for the user. Touches: reads events and refunds. Reviewed in PR 18 (2026-11-09, session 04ec72ff).
+        /// </summary>
         public async Task<GateCheckResult> CheckChargebackHistory(string stripeCustomerId, string userId)
         {
-            var stripeChargebacks = await _dbContext.StripeEvents
-                .CountAsync(e => e.Customer == stripeCustomerId && 
+            var stripeChargebacks = await _context.StripeEvents
+                .CountAsync(e => e.Customer == stripeCustomerId &&
                                  e.Type.Contains("chargeback"));
 
-            var refundChargebacks = await _dbContext.Refunds
-                .CountAsync(r => r.UserId == userId && 
+            var refundChargebacks = await _context.Refunds
+                .CountAsync(r => r.UserId == userId &&
                                  r.Status == "chargebacked");
 
             var totalChargebacks = stripeChargebacks + refundChargebacks;
@@ -188,29 +236,34 @@ namespace TrialAbusePrevention
             else decision = GateDecision.Fail;
 
             var reason = $"User {userId} has {totalChargebacks} chargeback(s)";
-            _logger.LogInformation("Gate check: chargeback_history, user_id={UserId}, chargebacks={Chargebacks}, decision={Decision}", 
+            _logger.LogInformation("Gate check: chargeback_history, user_id={UserId}, chargebacks={Chargebacks}, decision={Decision}",
                 userId, totalChargebacks, decision);
 
-            return new GateCheckResult
-            {
-                Decision = decision,
-                Reason = reason
-            };
+            return new GateCheckResult { Decision = decision, Reason = reason };
         }
 
-        public async Task LogAbuseEntry(TrialAbuseLedgerEntry entry)
+        /// <summary>
+        /// Appends a trial ledger entry. Touches: inserts one row. Reviewed in PR 18 (2026-11-09, session 04ec72ff).
+        /// </summary>
+        public async Task LogAbuseEntry(TrialAbuseLedger entry)
         {
-            _dbContext.TrialAbuseLedgers.Add(entry);
-            await _dbContext.SaveChangesAsync();
+            _context.TrialAbuseLedgers.Add(entry);
+            await _context.SaveChangesAsync();
         }
 
+        /// <summary>
+        /// Records one gate decision. Touches: inserts one row. Reviewed in PR 18 (2026-11-09, session 04ec72ff).
+        /// </summary>
         public async Task LogGateDecision(GateDecisionLog log)
         {
-            _dbContext.GateDecisionLogs.Add(log);
-            await _dbContext.SaveChangesAsync();
+            _context.GateDecisionLogs.Add(log);
+            await _context.SaveChangesAsync();
         }
 
-        private static string ComputeSha256Hash(string input)
+        /// <summary>
+        /// Lower-case hex SHA-256 of the UTF-8 input (device fingerprints). Pure. Reviewed in PR 18 (2026-11-09, session 04ec72ff).
+        /// </summary>
+        public static string ComputeSha256Hash(string input)
         {
             using var sha256 = System.Security.Cryptography.SHA256.Create();
             var bytes = sha256.ComputeHash(System.Text.Encoding.UTF8.GetBytes(input));
@@ -230,6 +283,9 @@ namespace TrialAbusePrevention
         public DbSet<Refund> Refunds { get; set; }
         public DbSet<User> Users { get; set; }
 
+        /// <summary>
+        /// Maps the trial-abuse entities; AbuseFlags stays text (comma-separated flags, not JSON). Reviewed in PR 18 (2026-11-09, session 04ec72ff).
+        /// </summary>
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             modelBuilder.Entity<TrialAbuseLedger>(entity =>
@@ -286,7 +342,7 @@ namespace TrialAbusePrevention
             {
                 entity.HasKey(e => e.Id);
                 entity.Property(e => e.CreatedAt).IsRequired();
-                entity.Property(e => e.AbuseFlags).HasColumnType("text");
+                entity.Property(e => e.AbuseFlags).HasColumnType("text");   // comma-separated flags, not JSON
             });
         }
     }
@@ -365,10 +421,12 @@ namespace TrialAbusePrevention
 
     public static class TrialAbusePreventionSchema
     {
+        /// <summary>
+        /// The plain SQL that creates the ledger, fingerprint and decision tables with their indexes. Pure. Reviewed in PR 18 (2026-11-09, session 04ec72ff).
+        /// </summary>
         public static string GetCreateTablesSql()
         {
             return @"
--- trial_abuse_ledger table
 CREATE TABLE IF NOT EXISTS trial_abuse_ledger (
     id SERIAL PRIMARY KEY,
     user_id VARCHAR(255) NOT NULL,
@@ -387,7 +445,6 @@ CREATE TABLE IF NOT EXISTS trial_abuse_ledger (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
--- device_fingerprints table
 CREATE TABLE IF NOT EXISTS device_fingerprints (
     id SERIAL PRIMARY KEY,
     user_id VARCHAR(255) NOT NULL,
@@ -399,7 +456,6 @@ CREATE TABLE IF NOT EXISTS device_fingerprints (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
--- gate_decisions table
 CREATE TABLE IF NOT EXISTS gate_decisions (
     id SERIAL PRIMARY KEY,
     user_id VARCHAR(255) NOT NULL,
@@ -410,7 +466,6 @@ CREATE TABLE IF NOT EXISTS gate_decisions (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
--- Indexes for performance
 CREATE INDEX IF NOT EXISTS idx_trial_abuse_ledger_email ON trial_abuse_ledger(email);
 CREATE INDEX IF NOT EXISTS idx_trial_abuse_ledger_stripe_payment_method_id ON trial_abuse_ledger(stripe_payment_method_id);
 CREATE INDEX IF NOT EXISTS idx_signups_ip_created_at ON signups(ip, created_at);

@@ -1,3 +1,11 @@
+/**
+ * Quota & rate-limiting tests, one jest test per check.
+ * Why: this file was a hand-written runner (runAllTests) that the library's runner counted as 0 framework tests, and
+ * its month-rollover check read the real calendar month. Converted to jest 2026-11-10, session
+ * session_012zDydZCZ4AChqhEZ4oVtaP: every check and assertion is kept, each check is now its own test, and the
+ * rollover check pins the service clock to January 2024. Touches: process memory only.
+ */
+import { describe, test } from "@jest/globals";
 import {
   InMemoryQuotaService,
   getCurrentMonth,
@@ -202,6 +210,12 @@ async function testFeatureGatePass(): Promise<void> {
   console.log("✓ feature_gate PASS → feature available in tier");
 }
 
+/**
+ * QUOTA feature_gate FAIL: a solo user asking for a team or enterprise feature gets 403
+ * { error: "feature_not_available_in_tier", tier, minimum_tier, upgrade_url }. In: a fresh service. Out: throws on
+ * failure. Changed 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP (Phase B.2 quotas amendment): also asserts the 403 and
+ * the exact body keys. Touches: memory.
+ */
 async function testFeatureGateFail(): Promise<void> {
   const service = new InMemoryQuotaService();
   const userId = "user10";
@@ -214,16 +228,25 @@ async function testFeatureGateFail(): Promise<void> {
   assertEqual(result.error!.tier, "solo", "Tier should be solo");
   assertEqual(result.error!.minimum_tier, "team", "Minimum tier should be team");
   assert(result.error!.upgrade_url !== undefined, "Upgrade URL should be present");
+  // 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP (Phase B.2 quotas amendment): the refusal is 403, and its body has
+  // exactly the four keys the spec names.
+  assertEqual(result.status, 403, "A feature-gate refusal is 403");
+  assertEqual(JSON.stringify(Object.keys(result.error!).sort()), JSON.stringify(["error", "minimum_tier", "tier", "upgrade_url"]),
+    "The refusal body is {error, tier, minimum_tier, upgrade_url}");
 
   const resultB = await service.checkFeatureGate(userId, tier, "feature_b");
   assert(!resultB.pass, "feature_b should not be available for solo");
   assertEqual(resultB.error!.minimum_tier, "enterprise", "Minimum tier for feature_b should be enterprise");
+  assertEqual(resultB.status, 403, "feature_b's refusal is 403 too");
+  const passed = await service.checkFeatureGate(userId, "team", "feature_a");
+  assertEqual(passed.status, undefined, "A pass carries no refusal status");
 
   console.log("✓ feature_gate FAIL → feature unavailable, 403 with upgrade hint");
 }
 
 async function testMonthRollover(): Promise<void> {
-  const service = new InMemoryQuotaService();
+  // The usage is recorded "now"; the check reads it back as month 2024-01, so "now" must be in January 2024.
+  const service = new InMemoryQuotaService({ now: () => new Date(Date.UTC(2024, 0, 15, 12, 0, 0)) });
   const userId = "user11";
   const tier: Tier = "solo";
   const oldMonth = "2024-01";
@@ -276,26 +299,60 @@ async function testTierUpgrade(): Promise<void> {
   console.log("✓ tier upgrade → limits updated immediately");
 }
 
-async function runAllTests(): Promise<void> {
-  console.log("Running Quota & Rate Limiting Tests...\n");
+/**
+ * QUOTA-13: -1 is unlimited in every quota. An enterprise user already holding more bytes than any other tier
+ * allows can still store a very large upload, and 10,001 recorded calls (past team's 10,000) still pass the
+ * API quota, while the same usage on team is refused. In: an in-memory service on a fixed clock. Out: throws on
+ * failure. Why: spec amendment 2026-11-10 (QUOTA-13); enterprise API calls used Infinity, storage -1.
+ * 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches: process memory only.
+ */
+async function testUnlimitedEnterprise(): Promise<void> {
+  const service = new InMemoryQuotaService({ now: () => new Date(Date.UTC(2026, 5, 15, 12, 0, 0)) });
+  assertEqual(API_CALL_LIMITS.enterprise, -1, "enterprise API limit is -1");
+  assertEqual(STORAGE_LIMITS.enterprise, -1, "enterprise storage limit is -1");
 
-  await testApiQuotaPass();
-  await testApiQuotaFail();
-  await testStorageQuotaPass();
-  await testStorageQuotaFail();
-  await testRateLimitPerUserPass();
-  await testRateLimitPerUserFail();
-  await testRateLimitPerIpPass();
-  await testRateLimitPerIpFail();
-  await testFeatureGatePass();
-  await testFeatureGateFail();
-  await testMonthRollover();
-  await testTierUpgrade();
+  await service.addStorage("ent", 200e9);
+  const big = await service.checkStorageQuota("ent", "enterprise", 5e12);
+  assert(big.pass, "enterprise upload of any size is stored");
 
-  console.log("\nAll tests passed!");
+  const teamLimit = API_CALL_LIMITS.team;
+  for (let i = 0; i <= teamLimit; i++) {
+    await service.incrementUsage("ent", "enterprise");
+    await service.incrementUsage("tm", "team");
+  }
+  const ent = await service.checkApiCallQuota("ent", "enterprise");
+  assert(ent.pass, "enterprise past every other tier's limit is never refused by the quota");
+  const team = await service.checkApiCallQuota("tm", "team");
+  assert(!team.pass, "team past its limit is refused");
+  const gates = service.getWhyChain().filter((w: any) => w.gate === "api_quota_check" && w.user_id === "ent");
+  assertEqual((gates[gates.length - 1] as any).limit, -1, "why_chain logs the -1 limit");
 }
 
-runAllTests().catch((err) => {
-  console.error("Test failed:", err);
-  process.exit(1);
+describe("Quota & Rate Limiting", () => {
+  // QUOTA-01
+  test("api_quota PASS → call succeeds, usage incremented", testApiQuotaPass);
+  // QUOTA-02
+  test("api_quota FAIL → call rejected 429", testApiQuotaFail);
+  // QUOTA-03
+  test("storage_quota PASS → file stored", testStorageQuotaPass);
+  // QUOTA-04
+  test("storage_quota FAIL → upload rejected 413", testStorageQuotaFail);
+  // QUOTA-05
+  test("rate_limit_per_user PASS → < 100/min allowed", testRateLimitPerUserPass);
+  // QUOTA-06
+  test("rate_limit_per_user FAIL → 100+/min rejected 429", testRateLimitPerUserFail);
+  // QUOTA-07
+  test("rate_limit_per_ip PASS → < 10/sec allowed", testRateLimitPerIpPass);
+  // QUOTA-08
+  test("rate_limit_per_ip FAIL → 10+/sec rejected 429", testRateLimitPerIpFail);
+  // QUOTA-09
+  test("feature_gate PASS → feature available in tier", testFeatureGatePass);
+  // QUOTA-10
+  test("feature_gate FAIL → feature unavailable, 403 with upgrade hint", testFeatureGateFail);
+  // QUOTA-11
+  test("month rollover → usage_metrics reset for new month", testMonthRollover);
+  // QUOTA-12
+  test("tier upgrade → limits updated immediately", testTierUpgrade);
+  // QUOTA-13
+  test("a limit of -1 is unlimited: enterprise storage of any size and API calls past every tier's limit", testUnlimitedEnterprise);
 });

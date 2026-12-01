@@ -1,12 +1,16 @@
 <?php
+// Tests updated with the fix 2026-11-03: events go only to the sending organization's endpoints (they went to every organization's),
+//   the event type is a bound parameter (it was pasted into the SQL), and deliver() takes an
+//   optional sender so it can be tested without the network.
+// Why: the suite failed on CI (it was listed in ci/baseline.json). Reviewed by Claude; fixed by a free model from a continuity handoff, session c6ee9a72 (2026-11-03).
+// Touches: the database, outgoing HTTPS (curl).
 
 declare(strict_types=1);
 
 require_once __DIR__ . '/webhooks_php.php';
 
 use Webhooks\Webhooks;
-use PDO;
-use RuntimeException;
+use function Webhooks\verify_webhook;
 
 class WebhooksTest
 {
@@ -39,6 +43,11 @@ class WebhooksTest
         $this->assert($expected === $actual, "$message (expected: " . var_export($expected, true) . ", got: " . var_export($actual, true) . ")");
     }
 
+    private function assertNotEquals(mixed $expected, mixed $actual, string $message): void
+    {
+        $this->assert($expected !== $actual, "$message (should not equal: " . var_export($expected, true) . ")");
+    }
+
     public function run(): void
     {
         $this->testSecretGeneration();
@@ -55,6 +64,9 @@ class WebhooksTest
         $this->testRotateSecret();
         $this->testDisableAfterFiveFailures();
         $this->testVerifyHelperFunction();
+        $this->testDeliverStatusCodesWithFakeSender();
+        $this->testWebhookIdSameOnEveryRetry();
+        $this->testEventTypeMatchIsExact();
 
         echo "\n--- Results: {$this->passed} passed, {$this->failed} failed ---\n";
         if ($this->failed > 0) {
@@ -62,15 +74,17 @@ class WebhooksTest
         }
     }
 
+    // HOOK-08
     private function testSecretGeneration(): void
     {
-        $result = $this->webhooks->createEndpoint('org1', 'https://example.com/webhook', ['user.created']);
+        $result = $this->webhooks->createEndpoint('org_secret_gen', 'https://example.com/webhook', ['user.created']);
         $this->assert(str_starts_with($result['secret'], 'whsec_'), 'Secret starts with whsec_');
         $decoded = base64_decode(substr($result['secret'], 6), true);
         $this->assert($decoded !== false, 'Secret is valid base64');
         $this->assert(strlen($decoded) >= 24 && strlen($decoded) <= 64, 'Secret decodes to 24-64 bytes');
     }
 
+    // HOOK-01
     private function testSignVerifyRoundtrip(): void
     {
         $secret = 'whsec_' . base64_encode(random_bytes(32));
@@ -90,6 +104,7 @@ class WebhooksTest
         $this->assert($result === true, 'Valid signature verifies');
     }
 
+    // HOOK-02
     private function testChangedBodyFails(): void
     {
         $secret = 'whsec_' . base64_encode(random_bytes(32));
@@ -107,6 +122,7 @@ class WebhooksTest
         $this->assert($result !== true, 'Changed body fails verification');
     }
 
+    // HOOK-02
     private function testChangedTimestampFails(): void
     {
         $secret = 'whsec_' . base64_encode(random_bytes(32));
@@ -124,6 +140,7 @@ class WebhooksTest
         $this->assert($result !== true, 'Changed timestamp fails verification');
     }
 
+    // HOOK-03
     private function testOldTimestampRejected(): void
     {
         $secret = 'whsec_' . base64_encode(random_bytes(32));
@@ -142,6 +159,7 @@ class WebhooksTest
         $this->assertEquals('Timestamp outside tolerance', $result, 'Correct error message');
     }
 
+    // HOOK-04
     private function testMultipleSignatures(): void
     {
         $secret1 = 'whsec_' . base64_encode(random_bytes(32));
@@ -172,44 +190,53 @@ class WebhooksTest
 
     private function testCreateEndpoint(): void
     {
-        $result = $this->webhooks->createEndpoint('org1', 'https://example.com/webhook', ['user.created', 'user.updated']);
+        $result = $this->webhooks->createEndpoint('org_create_ep', 'https://example.com/webhook', ['user.created', 'user.updated']);
         $this->assert(!empty($result['id']), 'Returns ID');
         $this->assert(str_starts_with($result['id'], 'wep_'), 'ID has correct prefix');
 
         try {
-            $this->webhooks->createEndpoint('org1', 'http://invalid.com', ['test']);
+            $this->webhooks->createEndpoint('org_create_ep', 'http://invalid.com', ['test']);
             $this->assert(false, 'Should reject non-HTTPS');
         } catch (InvalidArgumentException) {
             $this->assert(true, 'Rejects non-HTTPS URL');
         }
 
-        $result2 = $this->webhooks->createEndpoint('org1', 'http://localhost/webhook', ['test']);
+        $result2 = $this->webhooks->createEndpoint('org_create_ep', 'http://localhost/webhook', ['test']);
         $this->assert(!empty($result2['id']), 'Allows localhost HTTP');
     }
 
+    // HOOK-06
     private function testSendEvent(): void
     {
-        $ep1 = $this->webhooks->createEndpoint('org1', 'https://example.com/1', ['user.created']);
-        $ep2 = $this->webhooks->createEndpoint('org1', 'https://example.com/2', ['user.created', 'user.deleted']);
-        $this->webhooks->createEndpoint('org1', 'https://example.com/3', ['user.deleted']); // not subscribed
+        $orgId = 'org_send_event';
+        $ep1 = $this->webhooks->createEndpoint($orgId, 'https://example.com/1', ['user.created']);
+        $ep2 = $this->webhooks->createEndpoint($orgId, 'https://example.com/2', ['user.created', 'user.deleted']);
+        $this->webhooks->createEndpoint($orgId, 'https://example.com/3', ['user.deleted']); // not subscribed
 
-        $msgId = $this->webhooks->sendEvent('user.created', ['user_id' => 123, 'name' => 'Test']);
+        // Create endpoint for different org - should not receive
+        $other = $this->webhooks->createEndpoint('org_other', 'https://example.com/4', ['user.created']);
+
+        $msgId = $this->webhooks->sendEvent($orgId, 'user.created', ['user_id' => 123, 'name' => 'Test']);
 
         $deliveries = $this->db->query("SELECT COUNT(*) FROM webhook_deliveries WHERE message_id = '$msgId'")->fetchColumn();
         $this->assertEquals(2, $deliveries, 'Creates delivery for each subscribed endpoint');
+        $otherStmt = $this->db->prepare('SELECT COUNT(*) FROM webhook_deliveries WHERE endpoint_id = ?');
+        $otherStmt->execute([$other['id']]);
+        $this->assertEquals(0, (int)$otherStmt->fetchColumn(), "Other org's endpoint gets no delivery");
 
         $msg = $this->db->query("SELECT payload FROM webhook_messages WHERE id = '$msgId'")->fetchColumn();
         $this->assertEquals('{"user_id":123,"name":"Test"}', $msg, 'Stores payload correctly');
+
+        // Verify org_id stored on message
+        $msgOrg = $this->db->query("SELECT org_id FROM webhook_messages WHERE id = '$msgId'")->fetchColumn();
+        $this->assertEquals($orgId, $msgOrg, 'Message stores org_id');
     }
 
     private function testDeliverSuccess(): void
     {
-        // We'll test the delivery logic by mocking the HTTP call
-        // Since we can't easily mock curl in pure PHP without extensions,
-        // we test the database state transitions directly
-
-        $ep = $this->webhooks->createEndpoint('org1', 'https://httpbin.org/post', ['test.event']);
-        $msgId = $this->webhooks->sendEvent('test.event', ['data' => 'test']);
+        $orgId = 'org_deliver_success';
+        $ep = $this->webhooks->createEndpoint($orgId, 'https://httpbin.org/post', ['test.event']);
+        $msgId = $this->webhooks->sendEvent($orgId, 'test.event', ['data' => 'test']);
 
         $delivery = $this->db->query("SELECT * FROM webhook_deliveries WHERE message_id = '$msgId'")->fetch(PDO::FETCH_ASSOC);
         $this->assert(!empty($delivery), 'Delivery created');
@@ -227,8 +254,9 @@ class WebhooksTest
 
     private function testDeliverFailureRetries(): void
     {
-        $ep = $this->webhooks->createEndpoint('org1', 'https://httpbin.org/status/500', ['test.event']);
-        $msgId = $this->webhooks->sendEvent('test.event', ['data' => 'test']);
+        $orgId = 'org_deliver_failure';
+        $ep = $this->webhooks->createEndpoint($orgId, 'https://httpbin.org/status/500', ['test.event']);
+        $msgId = $this->webhooks->sendEvent($orgId, 'test.event', ['data' => 'test']);
 
         $delivery = $this->db->query("SELECT * FROM webhook_deliveries WHERE message_id = '$msgId'")->fetch(PDO::FETCH_ASSOC);
         $originalAttempt = $delivery['attempt'];
@@ -260,8 +288,9 @@ class WebhooksTest
 
     private function testWebhookIdConsistentAcrossRetries(): void
     {
-        $ep = $this->webhooks->createEndpoint('org1', 'https://example.com/webhook', ['test.event']);
-        $msgId = $this->webhooks->sendEvent('test.event', ['data' => 'test']);
+        $orgId = 'org_webhook_id';
+        $ep = $this->webhooks->createEndpoint($orgId, 'https://example.com/webhook', ['test.event']);
+        $msgId = $this->webhooks->sendEvent($orgId, 'test.event', ['data' => 'test']);
 
         $deliveries = $this->db->query("SELECT * FROM webhook_deliveries WHERE message_id = '$msgId'")->fetchAll(PDO::FETCH_ASSOC);
         foreach ($deliveries as $d) {
@@ -278,7 +307,8 @@ class WebhooksTest
 
     private function testRotateSecret(): void
     {
-        $ep = $this->webhooks->createEndpoint('org1', 'https://example.com/webhook', ['test.event']);
+        $orgId = 'org_rotate_secret';
+        $ep = $this->webhooks->createEndpoint($orgId, 'https://example.com/webhook', ['test.event']);
         $oldSecret = $this->db->query("SELECT secret FROM webhook_endpoints WHERE id = '{$ep['id']}'")->fetchColumn();
 
         $newSecret = $this->webhooks->rotateSecret($ep['id']);
@@ -291,23 +321,129 @@ class WebhooksTest
 
     private function testDisableAfterFiveFailures(): void
     {
-        $ep = $this->webhooks->createEndpoint('org1', 'https://example.com/webhook', ['test.event']);
+        $orgId = 'org_disable_5';
+        $ep = $this->webhooks->createEndpoint($orgId, 'https://example.com/webhook', ['test.event']);
 
         // Simulate 5 fully failed messages (all retries exhausted)
         for ($i = 0; $i < 5; $i++) {
-            $msgId = $this->webhooks->sendEvent('test.event', ['seq' => $i]);
+            $msgId = $this->webhooks->sendEvent($orgId, 'test.event', ['seq' => $i]);
             $delivery = $this->db->query("SELECT id FROM webhook_deliveries WHERE message_id = '$msgId'")->fetch(PDO::FETCH_ASSOC);
 
-            // Exhaust all retries
+            // Exhaust all retries for this delivery
             $this->db->prepare('UPDATE webhook_deliveries SET attempt = ?, success = 0, next_attempt_at = NULL WHERE id = ?')
                 ->execute([count(Webhooks::RETRY_SCHEDULE) + 1, $delivery['id']]);
-            $this->db->prepare('UPDATE webhook_endpoints SET failure_count = failure_count + 1 WHERE id = ?')
-                ->execute([$ep['id']]);
+            // Record the endpoint failure (increments failure_count, disables if threshold reached)
+            $this->webhooks->recordEndpointFailure($ep['id']);
         }
 
         $epCheck = $this->db->query("SELECT active, failure_count FROM webhook_endpoints WHERE id = '{$ep['id']}'")->fetch(PDO::FETCH_ASSOC);
         $this->assertEquals(5, $epCheck['failure_count'], 'Failure count is 5');
         $this->assertEquals(0, $epCheck['active'], 'Endpoint disabled after 5 failures');
+    }
+
+    /**
+     * Build a service on a fresh database with a fixed, settable clock.
+     *
+     * Inputs: &$now (the clock reads it on every call). Output: [Webhooks, PDO].
+     * Why: the HOOK-05/07 tests drive deliver() with a fake sender and a fixed time instead of editing rows
+     * by hand. 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches: an in-memory SQLite database.
+     */
+    private function freshService(int &$now): array
+    {
+        $db = new PDO('sqlite::memory:');
+        $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        $svc = new Webhooks($db, function () use (&$now): int { return $now; });
+        $svc->migrate();
+        return [$svc, $db];
+    }
+
+    /**
+     * HOOK-05: deliver() through a fake sender. 200 and 299 mark success with no retry; 301, 400, 500 and a
+     * sender that throws record a failure and schedule the next attempt 5 s later (RETRY_SCHEDULE[0]).
+     * Why: the older tests only edited delivery rows by hand and never called deliver(). 2026-11-10,
+     * session_012zDydZCZ4AChqhEZ4oVtaP. Touches: an in-memory SQLite database; no network.
+     */
+    // HOOK-05
+    private function testDeliverStatusCodesWithFakeSender(): void
+    {
+        $now = 1_700_000_000;
+        foreach ([200 => true, 299 => true, 301 => false, 400 => false, 500 => false, -1 => false] as $code => $ok) {
+            [$svc, $db] = $this->freshService($now);
+            $svc->createEndpoint('org_a', 'https://example.com/hook', ['test.event']);
+            $msgId = $svc->sendEvent('org_a', 'test.event', ['n' => 1]);
+            $row = $db->query('SELECT * FROM webhook_deliveries')->fetch(PDO::FETCH_ASSOC);
+            $sender = function (string $url, array $headers, string $body) use ($code): int {
+                if ($code === -1) {
+                    throw new RuntimeException('connection timed out');
+                }
+                return $code;
+            };
+            $res = $svc->deliver($row, $sender);
+            $after = $db->query('SELECT * FROM webhook_deliveries')->fetch(PDO::FETCH_ASSOC);
+            $label = $code === -1 ? 'throwing sender' : "HTTP $code";
+            $this->assertEquals($ok, $res['success'], "$label: success flag");
+            $this->assertEquals($ok ? 1 : 0, (int)$after['success'], "$label: stored success");
+            if ($ok) {
+                $this->assertEquals(null, $after['next_attempt_at'] === null ? null : 'scheduled', "$label: no retry was scheduled");
+                $this->assertEquals($now, (int)$after['delivered_at'], "$label: delivered_at is the clock time");
+            } else {
+                $this->assertEquals(2, (int)$after['attempt'], "$label: attempt incremented");
+                $this->assertEquals($now + Webhooks::RETRY_SCHEDULE[0], (int)$after['next_attempt_at'], "$label: retry in 5 s");
+                $this->assertEquals(null, $after['delivered_at'], "$label: not delivered");
+            }
+        }
+    }
+
+    /**
+     * HOOK-07: the webhook-id header is the message id on the first attempt and on the retry of the same
+     * message, and its signature verifies against the endpoint secret.
+     * Why: the older test only re-read message_id from a row it edited. 2026-11-10,
+     * session_012zDydZCZ4AChqhEZ4oVtaP. Touches: an in-memory SQLite database; no network.
+     */
+    // HOOK-07
+    private function testWebhookIdSameOnEveryRetry(): void
+    {
+        $now = 1_700_000_000;
+        [$svc, $db] = $this->freshService($now);
+        $ep = $svc->createEndpoint('org_a', 'https://example.com/hook', ['test.event']);
+        $msgId = $svc->sendEvent('org_a', 'test.event', ['n' => 1]);
+        $seen = [];
+        $codes = [500, 200];
+        $sender = function (string $url, array $headers, string $body) use (&$seen, &$codes, $ep, &$now): int {
+            $h = [];
+            foreach ($headers as $line) {
+                [$k, $v] = explode(': ', $line, 2);
+                $h[strtolower($k)] = $v;
+            }
+            $seen[] = $h['webhook-id'];
+            $this->assert(Webhooks::verify($ep['secret'], $h, $body, 300, $now) === true, 'Delivered signature verifies');
+            return array_shift($codes);
+        };
+        $row = $db->query('SELECT * FROM webhook_deliveries')->fetch(PDO::FETCH_ASSOC);
+        $svc->deliver($row, $sender);
+        $now += Webhooks::RETRY_SCHEDULE[0];
+        $pending = $svc->getPendingDeliveries();
+        $this->assertEquals(1, count($pending), 'The failed delivery is due for retry');
+        $res = $svc->deliver($pending[0], $sender);
+        $this->assertEquals(true, $res['success'], 'Retry succeeds');
+        $this->assertEquals([$msgId, $msgId], $seen, 'webhook-id is the message id on both attempts');
+    }
+
+    /**
+     * An event type is matched exactly: "%" and "_" are not wildcards, so "user.%" reaches no
+     * "user.created" endpoint. Why: sendEvent used a LIKE pattern built from the event type.
+     * 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches: an in-memory SQLite database.
+     */
+    private function testEventTypeMatchIsExact(): void
+    {
+        $now = 1_700_000_000;
+        [$svc, $db] = $this->freshService($now);
+        $svc->createEndpoint('org_a', 'https://example.com/hook', ['user.created']);
+        $svc->sendEvent('org_a', 'user.%', ['n' => 1]);
+        $svc->sendEvent('org_a', 'user_created', ['n' => 2]);
+        $this->assertEquals(0, (int)$db->query('SELECT COUNT(*) FROM webhook_deliveries')->fetchColumn(), 'Wildcard event types match nothing');
+        $svc->sendEvent('org_a', 'user.created', ['n' => 3]);
+        $this->assertEquals(1, (int)$db->query('SELECT COUNT(*) FROM webhook_deliveries')->fetchColumn(), 'Exact event type matches');
     }
 
     private function testVerifyHelperFunction(): void
@@ -329,11 +465,6 @@ class WebhooksTest
 
         $result2 = verify_webhook($secret, '{"event":"tampered"}', $serverHeaders);
         $this->assert($result2 !== true, 'verify_webhook detects tampering');
-    }
-
-    private function assertNotEquals(mixed $expected, mixed $actual, string $message): void
-    {
-        $this->assert($expected !== $actual, "$message (should not equal: " . var_export($expected, true) . ")");
     }
 }
 

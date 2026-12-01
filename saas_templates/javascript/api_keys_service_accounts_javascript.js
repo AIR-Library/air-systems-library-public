@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
   last_used_at TEXT,
   is_active INTEGER NOT NULL DEFAULT 1,
   rotated_at TEXT,
-  grace_period_ends_at TEXT
+  grace_period_ends_at TEXT,
+  previous_key_secret_hash TEXT
 );
 
 CREATE TABLE IF NOT EXISTS api_key_usage (
@@ -220,6 +221,7 @@ class ApiKeyService {
       is_active: true,
       rotated_at: null,
       grace_period_ends_at: null,
+      previous_key_secret_hash: null,
     };
     this.store.insertKey(record);
 
@@ -232,9 +234,27 @@ class ApiKeyService {
     };
   }
 
+  /**
+   * The caller's own key record, or a 404 for a key that does not exist or belongs to someone else (the same answer,
+   * so a caller cannot probe other users' key ids). In: key id, the VERIFIED caller's user id (from the auth layer,
+   * never the request body). 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP: revoke, rotate and usage took any key id
+   * from any caller. Touches: the store (read).
+   */
+  _ownedKey(apiKeyId, callerUserId) {
+    if (callerUserId == null || callerUserId === '') throw new ApiKeyError(401, 'Authentication required', 'AUTH_REQUIRED');
+    const rec = this.store.findKey(apiKeyId);
+    if (!rec || rec.user_id !== callerUserId) throw new ApiKeyError(404, 'API key not found', 'NOT_FOUND');
+    return rec;
+  }
+
+  /**
+   * listKeys(userId) -> { keys }: the keys of ONE user (the verified caller), never the secret.
+   * [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] a missing user id is 401; it used to list every user's keys.
+   * Touches: the store (read).
+   */
   listKeys(userId) {
-    const all = this.store.listKeys();
-    const filtered = userId ? all.filter((k) => k.user_id === userId) : all;
+    if (userId == null || userId === '') throw new ApiKeyError(401, 'Authentication required', 'AUTH_REQUIRED');
+    const filtered = this.store.listKeys().filter((k) => k.user_id === userId);
     return {
       keys: filtered.map((k) => ({
         api_key_id: k.id,
@@ -248,24 +268,43 @@ class ApiKeyService {
     };
   }
 
-  revokeKey(apiKeyId) {
-    const rec = this.store.findKey(apiKeyId);
-    if (!rec) throw new ApiKeyError(404, 'API key not found', 'NOT_FOUND');
+  /**
+   * revokeKey(apiKeyId, callerUserId) -> { success, revoked_at }: revokes one of the caller's own keys (KEYS-03).
+   * [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] owner check added (404 for anyone else's key). Touches: the store.
+   */
+  revokeKey(apiKeyId, callerUserId) {
+    this._ownedKey(apiKeyId, callerUserId);
     const revokedAt = this.now();
     this.store.updateKey(apiKeyId, { is_active: false, rotated_at: revokedAt, grace_period_ends_at: null });
     return { success: true, revoked_at: revokedAt };
   }
 
-  rotateKey(apiKeyId) {
-    const rec = this.store.findKey(apiKeyId);
-    if (!rec) throw new ApiKeyError(404, 'API key not found', 'NOT_FOUND');
+  /**
+   * rotateKey(apiKeyId, callerUserId) -> { new_key, old_key_revoked_at, grace_period_ends_at } for one of the caller's
+   * own keys (KEYS-06). [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] owner check added. Touches: the store.
+   */
+  async rotateKey(apiKeyId, callerUserId) {
+    const rec = this._ownedKey(apiKeyId, callerUserId);
     const nowMs = new Date(this.now()).getTime();
+    // A revoked key stays revoked, and one grace period at a time: a second rotation would end the first one's early
+    // for clients still on the original key (2026-11-08, session f3daac6e, from review).
+    if (!rec.is_active) throw new ApiKeyError(409, 'API key is revoked', 'REVOKED');
+    if (rec.grace_period_ends_at && new Date(rec.grace_period_ends_at).getTime() > nowMs) {
+      throw new ApiKeyError(409, 'The previous rotation is still in its grace period', 'ROTATION_IN_PROGRESS');
+    }
     const oldKeyRevokedAt = this.now();
     const gracePeriodEndsAt = new Date(nowMs + GRACE_PERIOD_MS).toISOString();
     const newKey = generateKey(this.env);
-    const newHash = bcrypt.hashSync(newKey, this.bcryptRounds);
+    const newHash = await bcrypt.hash(newKey, this.bcryptRounds);
+    // Hashing yields to other requests. If the key was revoked or rotated meanwhile, writing now would undo that.
+    const current = this.store.findKey(apiKeyId);
+    if (!current || !current.is_active || current.key_secret_hash !== rec.key_secret_hash) {
+      throw new ApiKeyError(409, 'API key changed during rotation', 'CONFLICT');
+    }
+    const oldHash = rec.key_secret_hash;
     this.store.updateKey(apiKeyId, {
       key_secret_hash: newHash,
+      previous_key_secret_hash: oldHash,
       is_active: true,
       rotated_at: oldKeyRevokedAt,
       grace_period_ends_at: gracePeriodEndsAt,
@@ -279,7 +318,6 @@ class ApiKeyService {
 
   async authenticate(apiKey, method, path) {
     if (!apiKey) throw new ApiKeyError(401, 'Missing API key', 'MISSING_KEY');
-    const rec = this.store.findKeyBySecret ? null : null;
     const record = await this._findKeyBySecret(apiKey);
     if (!record) throw new ApiKeyError(401, 'Invalid API key', 'INVALID_KEY');
 
@@ -320,9 +358,17 @@ class ApiKeyService {
 
   async _findKeyBySecret(secret) {
     const all = this.store.listKeys();
+    const nowMs = new Date(this.now()).getTime();
     for (const rec of all) {
       const match = await bcrypt.compare(secret, rec.key_secret_hash);
       if (match) return rec;
+      if (rec.previous_key_secret_hash && rec.grace_period_ends_at) {
+        const graceEndsMs = new Date(rec.grace_period_ends_at).getTime();
+        if (nowMs < graceEndsMs) {
+          const oldMatch = await bcrypt.compare(secret, rec.previous_key_secret_hash);
+          if (oldMatch) return rec;
+        }
+      }
     }
     return null;
   }
@@ -342,9 +388,12 @@ class ApiKeyService {
     this._logUsage(keyId, method, path, status || 200);
   }
 
-  getUsageStats(apiKeyId, from, to) {
-    const rec = this.store.findKey(apiKeyId);
-    if (!rec) throw new ApiKeyError(404, 'API key not found', 'NOT_FOUND');
+  /**
+   * getUsageStats(apiKeyId, from, to, callerUserId) -> usage of one of the caller's own keys (KEYS-08).
+   * [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] owner check added. Touches: the store (read).
+   */
+  getUsageStats(apiKeyId, from, to, callerUserId) {
+    this._ownedKey(apiKeyId, callerUserId);
     const rows = this.store.listUsage(apiKeyId, from, to);
     const byEndpoint = {};
     const errors = {};
@@ -367,7 +416,15 @@ class ApiKeyService {
     };
   }
 
-  adminListKeys({ userId, status } = {}) {
+  /**
+   * adminListKeys(filters, caller) -> { keys, total }: every key for audit (KEYS-09), admin only.
+   * In: { userId, status: 'active'|'inactive' }, the VERIFIED caller ({ role: 'admin' } or { is_admin: true }).
+   * [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] the admin check was missing (403 admin_only now). Touches: the store.
+   */
+  adminListKeys({ userId, status } = {}, caller) {
+    if (!caller || (caller.role !== 'admin' && caller.is_admin !== true)) {
+      throw new ApiKeyError(403, 'Admin only', 'ADMIN_ONLY');
+    }
     let all = this.store.listKeys();
     if (userId) all = all.filter((k) => k.user_id === userId);
     if (status) {

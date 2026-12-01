@@ -1,4 +1,8 @@
 <?php
+// Tests updated with the fix 2026-11-03: this file held a model's notes instead of code; it now implements the spec. An unknown
+//   tier fails closed, only served requests count against the monthly quota, months are UTC.
+// Why: the suite failed on CI (it was listed in ci/baseline.json). Reviewed by Claude; fixed by a free model from a continuity handoff, session c6ee9a72 (2026-11-03).
+// Touches: the database, error_log().
 declare(strict_types=1);
 
 require_once 'quotas_rate_limiting_php.php';
@@ -7,13 +11,46 @@ class QuotaRateLimitingTest
 {
     private PDO $pdo;
     private QuotaRateLimiter $limiter;
+    /** Fixed test time (2026-11-10 12:00:00 UTC); the limiter reads it through its injected clock. */
+    private int $now = 0;
 
-    protected function setUp(): void
+    /**
+     * Fresh in-memory database and a limiter on a fixed clock, so the per-second and per-minute windows never
+     * straddle a real second boundary (it used the wall clock; 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP).
+     */
+    public function setUp(): void
     {
         $this->pdo = new PDO('sqlite::memory:');
         $this->pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
         $this->createTables();
-        $this->limiter = new QuotaRateLimiter($this->pdo);
+        $this->now = gmmktime(12, 0, 0, 11, 10, 2026);
+        $this->limiter = new QuotaRateLimiter($this->pdo, fn(): int => $this->now);
+    }
+
+    /**
+     * QUOTA-13: enterprise's -1 limits are unlimited. A 5 TB upload is stored, and API calls past every other
+     * tier's monthly limit (team 10,000) never get 429 from the quota; the usage still counts.
+     * Why: amended spec. 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches: the in-memory database.
+     */
+    // QUOTA-13
+    public function testEnterpriseMinusOneIsUnlimited(): void
+    {
+        $huge = 5 * 1000 * 1000 * 1000 * 1000;
+        $result = $this->limiter->checkRequest(7, 'enterprise', '10.0.7.1', '/upload', $huge, null, null);
+        $this->assertNull($result, 'a 5 TB enterprise upload passes');
+        $this->assertEquals($huge, (int)$this->pdo->query("SELECT SUM(bytes) FROM user_files WHERE user_id = 7")->fetchColumn());
+        $this->pdo->prepare("UPDATE usage_metrics SET call_count = 10001 WHERE user_id = 7 AND month = ?")
+            ->execute([gmdate('Y-m', $this->now)]);
+        for ($i = 0; $i < 3; $i++) {
+            $this->now += 2; // stay clear of the per-second IP limit; the quota is what is under test
+            $result = $this->limiter->checkRequest(7, 'enterprise', '10.0.7.1', '/api/test', 0, null, null);
+            $this->assertNull($result, 'enterprise call past every other tier\'s limit passes');
+        }
+        $this->assertEquals(10004, (int)$this->pdo->query("SELECT call_count FROM usage_metrics WHERE user_id = 7")->fetchColumn());
+        // The same usage on team is rejected, so the pass above is the -1 rule, not a broken check.
+        $result = $this->limiter->checkRequest(7, 'team', '10.0.7.2', '/api/test', 0, null, null);
+        $this->assertEquals(429, $result['status']);
+        $this->assertEquals(10000, $result['body']['limit']);
     }
 
     private function createTables(): void
@@ -48,9 +85,9 @@ class QuotaRateLimitingTest
         $this->pdo->exec($ddl);
     }
 
+    // QUOTA-01
     public function testApiQuotaPass(): void
     {
-        $this->setUp();
         $result = $this->limiter->checkRequest(
             1,
             'solo',
@@ -62,26 +99,19 @@ class QuotaRateLimitingTest
         );
         $this->assertNull($result);
         $stmt = $this->pdo->prepare("SELECT call_count FROM usage_metrics WHERE user_id = ? AND month = ?");
-        $month = (new DateTime())->format('Y-m');
+        $month = gmdate('Y-m', $this->now); // the limiter's clock month (2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP)
         $stmt->execute([1, $month]);
         $this->assertEquals(1, (int)$stmt->fetchColumn());
     }
 
+    // QUOTA-02
     public function testApiQuotaFail(): void
     {
-        $this->setUp();
-        // Exhaust solo quota (1000)
-        for ($i = 0; $i < 1000; $i++) {
-            $this->limiter->checkRequest(
-                1,
-                'solo',
-                '127.0.0.1',
-                '/api/test',
-                0,
-                null,
-                null
-            );
-        }
+        // Set usage to limit directly (bypass rate limits for quota test)
+        $month = gmdate('Y-m', $this->now); // the limiter's clock month (2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP)
+        $this->pdo->prepare("INSERT INTO usage_metrics (user_id, month, call_count) VALUES (1, ?, 1000)")
+            ->execute([$month]);
+
         $result = $this->limiter->checkRequest(
             1,
             'solo',
@@ -96,12 +126,12 @@ class QuotaRateLimitingTest
         $this->assertEquals('quota_exceeded', $result['body']['error']);
         $this->assertEquals(1000, $result['body']['usage']);
         $this->assertEquals(1000, $result['body']['limit']);
-        $this->assertStringMatchesFormat('%d-%02d-01', $result['body']['reset_date']);
+        $this->assertStringMatchesFormat('Y-m-01', $result['body']['reset_date']);
     }
 
+    // QUOTA-03
     public function testStorageQuotaPass(): void
     {
-        $this->setUp();
         $result = $this->limiter->checkRequest(
             1,
             'solo',
@@ -117,9 +147,9 @@ class QuotaRateLimitingTest
         $this->assertEquals(100, (int)$stmt->fetchColumn());
     }
 
+    // QUOTA-04
     public function testStorageQuotaFail(): void
     {
-        $this->setUp();
         // Exhaust solo storage (1 GB = 1000000000 bytes)
         $this->pdo->prepare("INSERT INTO user_files (user_id, bytes) VALUES (1, 1000000000)")->execute();
         $result = $this->limiter->checkRequest(
@@ -138,15 +168,16 @@ class QuotaRateLimitingTest
         $this->assertEquals(1000000000, $result['body']['limit']);
     }
 
+    // QUOTA-05
     public function testRateLimitPerUserPass(): void
     {
-        $this->setUp();
-        // 99 requests should pass
+        // 99 requests should pass (use different IPs to avoid IP rate limit)
         for ($i = 0; $i < 99; $i++) {
+            $ip = '10.0.0.' . ($i + 1);
             $result = $this->limiter->checkRequest(
                 1,
                 'solo',
-                '127.0.0.1',
+                $ip,
                 '/api/test',
                 0,
                 null,
@@ -158,7 +189,7 @@ class QuotaRateLimitingTest
         $result = $this->limiter->checkRequest(
             1,
             'solo',
-            '127.0.0.1',
+            '10.0.0.100',
             '/api/test',
             0,
             null,
@@ -167,15 +198,16 @@ class QuotaRateLimitingTest
         $this->assertNull($result);
     }
 
+    // QUOTA-06
     public function testRateLimitPerUserFail(): void
     {
-        $this->setUp();
         // 100 requests should pass (limit is 100 per minute)
         for ($i = 0; $i < 100; $i++) {
+            $ip = '10.0.0.' . ($i + 1);
             $result = $this->limiter->checkRequest(
                 1,
                 'solo',
-                '127.0.0.1',
+                $ip,
                 '/api/test',
                 0,
                 null,
@@ -187,7 +219,7 @@ class QuotaRateLimitingTest
         $result = $this->limiter->checkRequest(
             1,
             'solo',
-            '127.0.0.1',
+            '10.0.0.101',
             '/api/test',
             0,
             null,
@@ -199,9 +231,9 @@ class QuotaRateLimitingTest
         $this->assertEquals(60, $result['body']['reset_seconds']);
     }
 
+    // QUOTA-07
     public function testRateLimitPerIpPass(): void
     {
-        $this->setUp();
         // 9 requests should pass
         for ($i = 0; $i < 9; $i++) {
             $result = $this->limiter->checkRequest(
@@ -228,9 +260,9 @@ class QuotaRateLimitingTest
         $this->assertNull($result);
     }
 
+    // QUOTA-08
     public function testRateLimitPerIpFail(): void
     {
-        $this->setUp();
         // 10 requests should pass (limit is 10 per second)
         for ($i = 0; $i < 10; $i++) {
             $result = $this->limiter->checkRequest(
@@ -260,9 +292,9 @@ class QuotaRateLimitingTest
         $this->assertEquals(1, $result['body']['reset_seconds']);
     }
 
+    // QUOTA-09
     public function testFeatureGatePass(): void
     {
-        $this->setUp();
         // feature_c is available in solo
         $result = $this->limiter->checkRequest(
             1,
@@ -276,9 +308,9 @@ class QuotaRateLimitingTest
         $this->assertNull($result);
     }
 
+    // QUOTA-10
     public function testFeatureGateFail(): void
     {
-        $this->setUp();
         // feature_b is not available in solo
         $result = $this->limiter->checkRequest(
             1,
@@ -293,13 +325,21 @@ class QuotaRateLimitingTest
         $this->assertEquals(403, $result['status']);
         $this->assertEquals('feature_not_available_in_tier', $result['body']['error']);
         $this->assertEquals('https://example.com/upgrade', $result['body']['upgrade_url']);
+        // Added 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP (Phase B.2): the refusal is exactly
+        // 403 {error, tier, minimum_tier, upgrade_url} in every language.
+        $this->assertEquals(
+            ['error' => 'feature_not_available_in_tier', 'tier' => 'solo', 'minimum_tier' => 'enterprise', 'upgrade_url' => 'https://example.com/upgrade'],
+            $result['body']
+        );
+        $teamOnly = $this->limiter->checkRequest(2, 'solo', '127.0.0.2', '/api/feature_a', 0, 'feature_a', 'https://example.com/upgrade');
+        $this->assertEquals([403, 'solo', 'team'], [$teamOnly['status'], $teamOnly['body']['tier'], $teamOnly['body']['minimum_tier']]);
     }
 
+    // QUOTA-11
     public function testMonthRollover(): void
     {
-        $this->setUp();
-        // Set usage to limit for current month
-        $currentMonth = (new DateTime())->format('Y-m');
+        // Set usage to limit for current month (the limiter's clock month; 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP)
+        $currentMonth = gmdate('Y-m', $this->now);
         $this->pdo->prepare("INSERT INTO usage_metrics (user_id, month, call_count) VALUES (1, ?, 1000)")
             ->execute([$currentMonth]);
         // Request should fail (quota exhausted)
@@ -315,9 +355,10 @@ class QuotaRateLimitingTest
         $this->assertNotNull($result);
         $this->assertEquals(429, $result['status']);
         // Now set month to next month
-        $nextMonth = (new DateTime())->modify('+1 month')->format('Y-m');
-        $this->pdo->prepare("INSERT INTO usage_metrics (user_id, month, call_count) VALUES (1, ?, 0)")
-            ->execute([$nextMonth]);
+        // Changed 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP: the clock moves into the next month instead of overriding the month and
+        // pre-seeding a zero row, so the rollover itself (a new month starts at zero usage) is what is tested.
+        $this->now = gmmktime(0, 0, 5, 12, 1, 2026);
+        $nextMonth = gmdate('Y-m', $this->now);
         // Request should pass (new month, usage reset)
         $result = $this->limiter->checkRequest(
             1,
@@ -334,21 +375,13 @@ class QuotaRateLimitingTest
         $this->assertEquals(1, (int)$stmt->fetchColumn());
     }
 
+    // QUOTA-12
     public function testTierUpgrade(): void
     {
-        $this->setUp();
-        // Exhaust solo quota (1000)
-        for ($i = 0; $i < 1000; $i++) {
-            $this->limiter->checkRequest(
-                1,
-                'solo',
-                '127.0.0.1',
-                '/api/test',
-                0,
-                null,
-                null
-            );
-        }
+        // Set usage to solo limit directly (bypass rate limits)
+        $month = gmdate('Y-m', $this->now); // the limiter's clock month (2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP)
+        $this->pdo->prepare("INSERT INTO usage_metrics (user_id, month, call_count) VALUES (1, ?, 1000)")
+            ->execute([$month]);
         // Next request as solo should fail
         $result = $this->limiter->checkRequest(
             1,
@@ -373,12 +406,31 @@ class QuotaRateLimitingTest
         );
         $this->assertNull($result);
         // Usage should now be 1001 for team
-        $month = (new DateTime())->format('Y-m');
-        $stmt = $this->pdo->prepare("SELECT call_count FROM usage_metrics WHERE user_id = ? AND month = ? AND tier = ?");
-        // Note: our usage_metrics doesn't store tier, so we check by user_id and month
         $stmt = $this->pdo->prepare("SELECT call_count FROM usage_metrics WHERE user_id = ? AND month = ?");
         $stmt->execute([1, $month]);
         $this->assertEquals(1001, (int)$stmt->fetchColumn());
+    }
+
+    public function testUnknownTierFailsClosed(): void
+    {
+        // An unknown tier must not fall through to enterprise's unlimited quota (2026-11-03 review)
+        $threw = false;
+        try {
+            $this->limiter->checkRequest(9, 'free', '10.0.0.9', '/api/test', 0, null, null);
+        } catch (InvalidArgumentException $e) {
+            $threw = true;
+        }
+        $this->assertEquals(true, $threw, 'unknown tier is refused');
+    }
+
+    public function testRejectedRequestDoesNotUseQuota(): void
+    {
+        // A request a later gate rejects (here the feature gate) is not served, so it is not counted
+        $result = $this->limiter->checkRequest(8, 'solo', '10.0.0.8', '/api/test', 0, 'feature_b', '/upgrade');
+        $this->assertNotNull($result);
+        $this->assertEquals(403, $result['status']);
+        $count = $this->pdo->query("SELECT IFNULL(SUM(call_count), 0) FROM usage_metrics WHERE user_id = 8")->fetchColumn();
+        $this->assertEquals(0, (int)$count);
     }
 
     private function assertNull(mixed $value, string $message = ''): void
@@ -431,15 +483,10 @@ foreach ($testMethods as $method) {
     } catch (Throwable $e) {
         echo 'F';
         $failed++;
-        // Uncomment below to see error details
-        // fwrite(STDERR, get_class($test) . "::{$method->name} failed: " . $e->getMessage() . PHP_EOL);
+        fwrite(STDERR, get_class($test) . "::{$method->name} failed: " . $e->getMessage() . "\n");
     }
 }
 
-echo PHP_EOL;
-echo "Passed: $passed, Failed: $failed" . PHP_EOL;
-
-if ($failed > 0) {
-    exit(1);
-}
-?>
+echo "\n";
+echo "Passed: $passed, Failed: $failed\n";
+exit($failed > 0 ? 1 : 0);

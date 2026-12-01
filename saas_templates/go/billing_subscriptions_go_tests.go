@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,10 +15,70 @@ import (
 	"time"
 
 	"github.com/stripe/stripe-go/v76"
-	"github.com/stripe/stripe-go/v76/invoice"
-	"github.com/stripe/stripe-go/v76/subscription"
 	_ "github.com/mattn/go-sqlite3"
 )
+
+// fakeStripe is the in-memory StripeAPI the tests use: it records calls and never touches the
+// network. Added 2026-11-10, session session_012zDydZCZ4AChqhEZ4oVtaP (the tests called
+// stripe.GetClient(), which does not exist in any stripe-go release).
+type fakeStripe struct {
+	created []string // "customer|price"
+	changed []string // "subscription|item id|price|proration_behavior" (one per update call)
+	updates int
+	items   map[string][]string // subscription id -> its item ids; a missing id has one item "si_<id>"
+	credit  int64
+}
+
+// CreateSubscription records the call and returns a subscription with a sequential fake id.
+func (f *fakeStripe) CreateSubscription(_ context.Context, customerID, priceID string) (*stripe.Subscription, error) {
+	f.created = append(f.created, customerID+"|"+priceID)
+	return &stripe.Subscription{ID: fmt.Sprintf("sub_fake_%d", len(f.created)), Status: "active"}, nil
+}
+
+// RetrieveSubscription returns the subscription with its configured items (default: one item,
+// "si_<subscription id>"). Added 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP (BILL-03). Touches nothing.
+func (f *fakeStripe) RetrieveSubscription(_ context.Context, subscriptionID string) (*stripe.Subscription, error) {
+	ids, ok := f.items[subscriptionID]
+	if !ok {
+		ids = []string{"si_" + subscriptionID}
+	}
+	list := &stripe.SubscriptionItemList{}
+	for _, id := range ids {
+		list.Data = append(list.Data, &stripe.SubscriptionItem{ID: id})
+	}
+	return &stripe.Subscription{ID: subscriptionID, Items: list}, nil
+}
+
+// UpdateSubscription records every item it is sent as "subscription|item id|price|proration" and
+// returns the configured proration credit. Changed 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP: was
+// ChangeSubscriptionPrice, which hid the item id from the test. Touches nothing.
+func (f *fakeStripe) UpdateSubscription(_ context.Context, subscriptionID string, params *stripe.SubscriptionParams) (int64, error) {
+	f.updates++
+	proration := ""
+	if params.ProrationBehavior != nil {
+		proration = *params.ProrationBehavior
+	}
+	for _, it := range params.Items {
+		id, price := "", ""
+		if it.ID != nil {
+			id = *it.ID
+		}
+		if it.Price != nil {
+			price = *it.Price
+		}
+		f.changed = append(f.changed, subscriptionID+"|"+id+"|"+price+"|"+proration)
+	}
+	return f.credit, nil
+}
+
+// signed configures a webhook secret for this test and returns a valid Stripe-Signature header for
+// payload. Added 2026-11-10, session session_012zDydZCZ4AChqhEZ4oVtaP: the spec requires every webhook
+// to be verified with STRIPE_WEBHOOK_SECRET before processing, so unsigned calls are now rejected.
+func signed(t *testing.T, payload []byte) string {
+	t.Helper()
+	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_unit")
+	return sign(payload, "whsec_unit")
+}
 
 func newTestService(t *testing.T) *BillingService {
 	t.Helper()
@@ -25,13 +86,15 @@ func newTestService(t *testing.T) *BillingService {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := NewBillingServiceWithClient(db, stripe.GetClient())
+	db.SetMaxOpenConns(1) // every new connection to :memory: would be a separate, empty database
+	svc := NewBillingServiceWithClient(db, &fakeStripe{credit: 250})
 	if err := svc.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	return svc
 }
 
+// BILL-01
 func TestCreateSubscriptionHappyPath(t *testing.T) {
 	svc := newTestService(t)
 	stripe.Key = "sk_test_dummy"
@@ -53,8 +116,12 @@ func TestCreateSubscriptionHappyPath(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("expected 1 subscription row, got %d", count)
 	}
+	if f := svc.stripe.(*fakeStripe); len(f.created) != 1 || f.created[0] != "cus_123|"+PriceID["solo"] {
+		t.Fatalf("expected one Stripe create for cus_123 at the solo price, got %v", f.created)
+	}
 }
 
+// BILL-02
 func TestCreateSubscriptionInvalidTier(t *testing.T) {
 	svc := newTestService(t)
 	_, err := svc.CreateSubscription(context.Background(), "cus_123", "platinum")
@@ -70,6 +137,7 @@ func TestCreateSubscriptionInvalidTier(t *testing.T) {
 	}
 }
 
+// BILL-03
 func TestChangePlanHappyPath(t *testing.T) {
 	svc := newTestService(t)
 	ctx := context.Background()
@@ -94,8 +162,39 @@ func TestChangePlanHappyPath(t *testing.T) {
 	if tier != "team" {
 		t.Fatalf("expected tier team, got %s", tier)
 	}
+	// 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP: BILL-03 (amended) requires the existing item's id
+	// with the new price, so Stripe swaps the price instead of adding a second item.
+	want := "sub_abc|si_sub_abc|" + PriceID["team"] + "|create_prorations"
+	if f := svc.stripe.(*fakeStripe); f.updates != 1 || len(f.changed) != 1 || f.changed[0] != want {
+		t.Fatalf("expected one Stripe update %q, got %v", want, f.changed)
+	}
+	if res["proration_credit"] != int64(250) {
+		t.Fatalf("expected the proration credit from Stripe (250), got %v", res["proration_credit"])
+	}
+
+	// Unknown tier: 400 invalid_tier, and Stripe is never updated.
+	_, err = svc.ChangePlan(ctx, "sub_abc", "platinum")
+	if e, ok := err.(*APIError); !ok || e.Status != http.StatusBadRequest || e.Code != "invalid_tier" {
+		t.Fatalf("unknown tier: want 400 invalid_tier, got %v", err)
+	}
+	// Not exactly one item (none, or two): 409 subscription_item_ambiguous, and Stripe is never updated.
+	f := svc.stripe.(*fakeStripe)
+	for _, items := range [][]string{{}, {"si_1", "si_2"}} {
+		f.items = map[string][]string{"sub_abc": items}
+		_, err = svc.ChangePlan(ctx, "sub_abc", "enterprise")
+		if e, ok := err.(*APIError); !ok || e.Status != http.StatusConflict || e.Code != "subscription_item_ambiguous" {
+			t.Fatalf("items %v: want 409 subscription_item_ambiguous, got %v", items, err)
+		}
+	}
+	if f.updates != 1 {
+		t.Fatalf("a refused change must not reach stripe.subscriptions.update; updates=%d", f.updates)
+	}
+	if err := svc.db.QueryRow("SELECT tier FROM subscriptions WHERE stripe_subscription_id='sub_abc'").Scan(&tier); err != nil || tier != "team" {
+		t.Fatalf("a refused change must not touch the tier; got %s (%v)", tier, err)
+	}
 }
 
+// BILL-04
 func TestQueueRefundHappyPath(t *testing.T) {
 	svc := newTestService(t)
 	ctx := context.Background()
@@ -121,6 +220,7 @@ func TestQueueRefundHappyPath(t *testing.T) {
 	}
 }
 
+// BILL-05
 func TestQueueRefundExceedsInvoice(t *testing.T) {
 	svc := newTestService(t)
 	ctx := context.Background()
@@ -146,18 +246,19 @@ func buildEvent(t *testing.T, id, typ string, raw interface{}) []byte {
 	event := stripe.Event{
 		ID:   id,
 		Type: stripe.EventType(typ),
-		Data: stripe.EventData{Raw: rawBytes},
+		Data: &stripe.EventData{Raw: rawBytes},
 	}
 	b, _ := json.Marshal(event)
 	return b
 }
 
+// BILL-06
 func TestHandleWebhookPaymentSucceeded(t *testing.T) {
 	svc := newTestService(t)
 	ctx := context.Background()
-	inv := invoice.Invoice{ID: "in_100", Customer: &stripe.Customer{ID: "cus_9"}, AmountPaid: 999}
+	inv := stripe.Invoice{ID: "in_100", Customer: &stripe.Customer{ID: "cus_9"}, AmountPaid: 999}
 	payload := buildEvent(t, "evt_1", "invoice.payment_succeeded", inv)
-	res, err := svc.HandleStripeWebhook(ctx, payload, "")
+	res, err := svc.HandleStripeWebhook(ctx, payload, signed(t, payload))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -180,15 +281,17 @@ func TestHandleWebhookPaymentSucceeded(t *testing.T) {
 	}
 }
 
+// BILL-07
 func TestHandleWebhookDuplicateEvent(t *testing.T) {
 	svc := newTestService(t)
 	ctx := context.Background()
-	inv := invoice.Invoice{ID: "in_200", Customer: &stripe.Customer{ID: "cus_9"}, AmountPaid: 500}
+	inv := stripe.Invoice{ID: "in_200", Customer: &stripe.Customer{ID: "cus_9"}, AmountPaid: 500}
 	payload := buildEvent(t, "evt_dup", "invoice.payment_succeeded", inv)
-	if _, err := svc.HandleStripeWebhook(ctx, payload, ""); err != nil {
+	sig := signed(t, payload)
+	if _, err := svc.HandleStripeWebhook(ctx, payload, sig); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.HandleStripeWebhook(ctx, payload, ""); err != nil {
+	if _, err := svc.HandleStripeWebhook(ctx, payload, sig); err != nil {
 		t.Fatal(err)
 	}
 	var auditCount int
@@ -200,6 +303,7 @@ func TestHandleWebhookDuplicateEvent(t *testing.T) {
 	}
 }
 
+// BILL-08
 func TestHandleWebhookSubscriptionUpdated(t *testing.T) {
 	svc := newTestService(t)
 	ctx := context.Background()
@@ -210,14 +314,14 @@ func TestHandleWebhookSubscriptionUpdated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sub := subscription.Subscription{
+	sub := stripe.Subscription{
 		ID:       "sub_upd",
 		Customer: &stripe.Customer{ID: "cus_9"},
 		Status:   "active",
-		Items:    &stripe.SubscriptionItemList{Data: []stripe.SubscriptionItem{{Price: &stripe.Price{LookupKey: "team"}}}},
+		Items:    &stripe.SubscriptionItemList{Data: []*stripe.SubscriptionItem{{Price: &stripe.Price{LookupKey: "team"}}}},
 	}
 	payload := buildEvent(t, "evt_upd", "customer.subscription.updated", sub)
-	if _, err := svc.HandleStripeWebhook(ctx, payload, ""); err != nil {
+	if _, err := svc.HandleStripeWebhook(ctx, payload, signed(t, payload)); err != nil {
 		t.Fatal(err)
 	}
 	var tier, status string
@@ -229,28 +333,35 @@ func TestHandleWebhookSubscriptionUpdated(t *testing.T) {
 	}
 }
 
+// TestWebhookInvalidSignature proves BILL-09: a bad Stripe-Signature is 400 invalid_signature.
+// In: none. Out: test failures. Why: Phase B.3 ruling (commit d4f4ed7): BILL-09 answers 400, Stripe's documented
+// answer and the same as stripe_webhook_entitlements; the assertion expected 403 before. 2026-11-10,
+// session_012zDydZCZ4AChqhEZ4oVtaP. Touches: the test database.
+// BILL-09
 func TestWebhookInvalidSignature(t *testing.T) {
 	svc := newTestService(t)
 	os.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_test")
 	defer os.Unsetenv("STRIPE_WEBHOOK_SECRET")
-	inv := invoice.Invoice{ID: "in_300", Customer: &stripe.Customer{ID: "cus_9"}, AmountPaid: 100}
+	inv := stripe.Invoice{ID: "in_300", Customer: &stripe.Customer{ID: "cus_9"}, AmountPaid: 100}
 	payload := buildEvent(t, "evt_sig", "invoice.payment_succeeded", inv)
 	_, err := svc.HandleStripeWebhook(context.Background(), payload, "t=123,v1=deadbeef")
 	if err == nil {
 		t.Fatal("expected signature error")
 	}
 	apiErr, ok := err.(*APIError)
-	if !ok || apiErr.Code != "invalid_signature" || apiErr.Status != http.StatusForbidden {
+	if !ok || apiErr.Code != "invalid_signature" || apiErr.Status != http.StatusBadRequest {
 		t.Fatalf("wrong error: %+v", err)
 	}
 }
 
+// BILL-10
 func TestWebhookResponseTime(t *testing.T) {
 	svc := newTestService(t)
-	inv := invoice.Invoice{ID: "in_400", Customer: &stripe.Customer{ID: "cus_9"}, AmountPaid: 100}
+	inv := stripe.Invoice{ID: "in_400", Customer: &stripe.Customer{ID: "cus_9"}, AmountPaid: 100}
 	payload := buildEvent(t, "evt_fast", "invoice.payment_succeeded", inv)
+	sig := signed(t, payload)
 	start := time.Now()
-	res, err := svc.HandleStripeWebhook(context.Background(), payload, "")
+	res, err := svc.HandleStripeWebhook(context.Background(), payload, sig)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatal(err)
@@ -277,7 +388,7 @@ func TestWebhookValidSignature(t *testing.T) {
 	svc := newTestService(t)
 	os.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_ok")
 	defer os.Unsetenv("STRIPE_WEBHOOK_SECRET")
-	inv := invoice.Invoice{ID: "in_500", Customer: &stripe.Customer{ID: "cus_9"}, AmountPaid: 100}
+	inv := stripe.Invoice{ID: "in_500", Customer: &stripe.Customer{ID: "cus_9"}, AmountPaid: 100}
 	payload := buildEvent(t, "evt_ok", "invoice.payment_succeeded", inv)
 	sig := sign(payload, "whsec_ok")
 	res, err := svc.HandleStripeWebhook(context.Background(), payload, sig)
@@ -294,7 +405,7 @@ func TestHTTPHandler(t *testing.T) {
 	svc := newTestService(t)
 	os.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_http")
 	defer os.Unsetenv("STRIPE_WEBHOOK_SECRET")
-	inv := invoice.Invoice{ID: "in_600", Customer: &stripe.Customer{ID: "cus_9"}, AmountPaid: 100}
+	inv := stripe.Invoice{ID: "in_600", Customer: &stripe.Customer{ID: "cus_9"}, AmountPaid: 100}
 	payload := buildEvent(t, "evt_http", "invoice.payment_succeeded", inv)
 	sig := sign(payload, "whsec_http")
 
@@ -355,7 +466,7 @@ type stringsReaderType struct {
 
 func (r *stringsReaderType) Read(p []byte) (int, error) {
 	if r.pos >= len(r.b) {
-		return 0, fmt.Errorf("EOF")
+		return 0, io.EOF // the io.Reader contract: a custom "EOF" error makes net/http abort the request
 	}
 	n := copy(p, r.b[r.pos:])
 	r.pos += n

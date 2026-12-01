@@ -1,3 +1,4 @@
+//! Health checks tests (TIER 3 spec, system 6). Touches: threads and memory only.
 mod health_checks_rust;
 
 use health_checks_rust::*;
@@ -20,6 +21,7 @@ fn make_checker() -> (Arc<InMemoryCheckStore>, HealthChecker) {
     (store, checker)
 }
 
+// HEALTH-01
 #[test]
 fn test_all_checks_pass_returns_200_pass() {
     let (_, checker) = make_checker();
@@ -33,6 +35,7 @@ fn test_all_checks_pass_returns_200_pass() {
     assert_eq!(resp.body, expected);
 }
 
+// HEALTH-02
 #[test]
 fn test_critical_check_fails_returns_503_fail() {
     let (_, checker) = make_checker();
@@ -46,6 +49,7 @@ fn test_critical_check_fails_returns_503_fail() {
     assert_eq!(resp.body, expected);
 }
 
+// HEALTH-03
 #[test]
 fn test_only_non_critical_fails_returns_200_warn() {
     let (_, checker) = make_checker();
@@ -59,6 +63,7 @@ fn test_only_non_critical_fails_returns_200_warn() {
     assert_eq!(resp.body, expected);
 }
 
+// HEALTH-04
 #[test]
 fn test_slow_check_past_timeout_fails_that_check() {
     let (_, checker) = make_checker();
@@ -75,6 +80,7 @@ fn test_slow_check_past_timeout_fails_that_check() {
     assert_eq!(resp.body, expected);
 }
 
+// HEALTH-05
 #[test]
 fn test_liveness_passes_when_dependency_would_fail() {
     let counter = Arc::new(AtomicU32::new(0));
@@ -97,6 +103,7 @@ fn test_liveness_passes_when_dependency_would_fail() {
     assert_eq!(counter.load(Ordering::SeqCst), 1);
 }
 
+// HEALTH-06
 #[test]
 fn test_output_contains_no_connection_string() {
     let (_, checker) = make_checker();
@@ -213,9 +220,11 @@ fn test_invalid_registrations_are_rejected() {
     assert_eq!(err.unwrap_err().code, "INVALID_TIMEOUT");
     
     checker.register_check("db", "datastore", Arc::new(|| true), true, 5000).unwrap();
-    let err = checker.register_check("db", "datastore", Arc::new(|| true), true, 5000);
-    assert_eq!(err.unwrap_err().code, "DUPLICATE_COMPONENT");
-    assert_eq!(err.unwrap_err().http_status, 409);
+    // Corrected 2026-11-10 (session_012zDydZCZ4AChqhEZ4oVtaP): `unwrap_err()` consumed `err`, so the
+    // second assertion could not compile; the error is unwrapped once and both fields are asserted.
+    let err = checker.register_check("db", "datastore", Arc::new(|| true), true, 5000).unwrap_err();
+    assert_eq!(err.code, "DUPLICATE_COMPONENT");
+    assert_eq!(err.http_status, 409);
     
     let ready = checker.readiness();
     assert!(ready.body.contains(r#""db:responseTime""#));
