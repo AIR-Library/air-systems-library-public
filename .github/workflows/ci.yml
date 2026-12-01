@@ -71,7 +71,11 @@ jobs:
         with: {dotnet-version: "8.0.x"}
       - uses: dtolnay/rust-toolchain@stable
         if: matrix.lang == 'rust'
-        with: {components: rustfmt}   # tools/run_suites.py parses every template with it
+        # sqlx 0.7.4 does not compile with the current stable Rust release
+        # (the runner otherwise advances this unpinned toolchain automatically).
+        # 1.99.1 is the last stable version verified by the repository's main CI
+        # before the compiler regression appeared.
+        with: {toolchain: "1.99.1", components: rustfmt}
 
       # Third-party packages are downloaded into .deps/ and cached per language.
       - uses: actions/cache@v5
