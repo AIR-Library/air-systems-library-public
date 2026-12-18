@@ -140,6 +140,31 @@ public class AuthSystemTests {
         assertEquals("too_short", res.get("reason"));
     }
 
+    /**
+     * A password of 64 characters or fewer that is over 72 bytes in UTF-8 is refused, never crashed: 37 x "\u00e9"
+     * (37 characters, 74 bytes) is password_rejected too_long at signup and stores nothing. With 36 x "\u00e9" (72
+     * bytes, the most bcrypt reads) as the real password, logging in with 37 x "\u00e9" is invalid_credentials, and the
+     * real one still signs in. Before the fix jBCrypt read only the first 72 bytes, so signup took the longer password
+     * and it signed in. In: none. Out: assertions. Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac.
+     * Touches: the shared in-memory database.
+     */
+    // AUTH-19
+    @Test
+    public void testPasswordOver72BytesRefused() {
+        String tooLong = "\u00e9".repeat(37);   // 37 characters, 74 bytes
+        String atLimit = "\u00e9".repeat(36);   // 36 characters, 72 bytes
+        Map<String, Object> res = AuthSystem.signup("long@example.com", tooLong, "Long Password", "1.2.19.19");
+        assertEquals("password_rejected", res.get("error"), String.valueOf(res));
+        assertEquals("too_long", res.get("reason"));
+        res = AuthSystem.signup("long@example.com", atLimit, "Long Password", "1.2.19.19");
+        assertEquals("pending_verification", res.get("status"), "the refused signup stored no user: " + res);
+        AuthSystem.verifyEmail("long@example.com", extractCodeFromEmail("long@example.com"));
+        res = AuthSystem.login("long@example.com", tooLong, "device19", "1.2.19.19");
+        assertEquals("invalid_credentials", res.get("error"), String.valueOf(res));
+        res = AuthSystem.login("long@example.com", atLimit, "device19", "1.2.19.19");
+        assertEquals("authenticated", res.get("status"), String.valueOf(res));
+    }
+
     // AUTH-04
     @Test
     public void testSignupIpRateLimit() {

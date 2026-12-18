@@ -838,7 +838,14 @@ public class AuthSystem {
         }
     }
 
+    /**
+     * True when the password matches the user's stored bcrypt hash. In: the user id and the typed password. Out: true
+     * or false. A password over PASSWORD_MAX_BYTES is false without calling bcrypt: signup never stores one, and
+     * jBCrypt would compare only its first 72 bytes. Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19).
+     * Touches: users (read).
+     */
     private static boolean checkPassword(long userId, String password) throws SQLException {
+        if (password.getBytes(StandardCharsets.UTF_8).length > PASSWORD_MAX_BYTES) return false;
         try (PreparedStatement ps = conn.prepareStatement("SELECT password_hash FROM users WHERE id = ?")) {
             ps.setLong(1, userId);
             ResultSet rs = ps.executeQuery();
@@ -1083,6 +1090,13 @@ public class AuthSystem {
     }
 
     /**
+     * The most bcrypt reads of a password, in UTF-8 bytes. jBCrypt ignores the rest, so a longer password that starts
+     * like the real one would sign in; and the 64-character rule counts characters, so 37 two-byte letters (74 bytes)
+     * passed it. Added 2026-12-18, Claude Code session df5d15ac (AUTH-19).
+     */
+    static final int PASSWORD_MAX_BYTES = 72;
+
+    /**
      * NIST SP 800-63B-4 password check. In: password, the user's email and name. Out: null when accepted, else the
      * reason "too_short" (< 15 characters), "too_long" (> 64) or "blocklisted" (common value, the user's email or name,
      * or the service name), checked IN THAT ORDER, first failure wins ("password123" is too_short).
@@ -1091,6 +1105,8 @@ public class AuthSystem {
      * Changed 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP (java bug list): the "invalid_chars" reason is gone; it is
      * not one of the spec's three reasons, and the spec accepts all printable ASCII, spaces and Unicode, so a password
      * is no longer refused for holding a control character.
+     * Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19): "too_long" also covers a password of 64 characters or
+     * fewer that is over PASSWORD_MAX_BYTES (72) bytes in UTF-8, the most bcrypt reads.
      * Touches: nothing.
      */
     private static String passwordStrengthCheck(String password, String email, String name) {
@@ -1098,6 +1114,7 @@ public class AuthSystem {
         int length = password.codePointCount(0, password.length());
         if (length < 15) return "too_short";
         if (length > 64) return "too_long";
+        if (password.getBytes(StandardCharsets.UTF_8).length > PASSWORD_MAX_BYTES) return "too_long";
 
         String lower = password.toLowerCase(Locale.ROOT);
         if (commonPasswords.contains(lower)) return "blocklisted";
