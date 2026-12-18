@@ -184,6 +184,49 @@ func TestSignupWeakPassword(t *testing.T) {
 	}
 }
 
+// AUTH-19
+// TestPasswordOver72BytesRefused: a password of 64 characters or fewer that is over 72 bytes is refused, never
+// crashed. 37 x "\u00e9" (37 characters, 74 bytes) is password_rejected too_long at signup and stores nothing.
+// With 36 x "\u00e9" (72 bytes, the most bcrypt reads) as the real password, logging in with 37 x "\u00e9" is
+// invalid_credentials, and the real one still signs in. Before the fix signup answered internal_error, and
+// CompareHashAndPassword, which reads 72 bytes, let the longer password sign in. In: nothing. Out: test
+// failures. Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac. Touches: an in-memory SQLite database.
+func TestPasswordOver72BytesRefused(t *testing.T) {
+	as, err := newTestAuth(t)
+	if err != nil {
+		t.Fatalf("NewAuthSystem failed: %v", err)
+	}
+	ctx := context.Background()
+	ip := "192.0.2.19"
+	tooLong := strings.Repeat("\u00e9", 37) // 37 characters, 74 bytes
+	atLimit := strings.Repeat("\u00e9", 36) // 36 characters, 72 bytes
+	resp := as.Signup(ctx, "long@example.com", tooLong, "Long Password", ip)
+	if resp["error"] != "password_rejected" || resp["reason"] != "too_long" {
+		t.Fatalf("37 x \u00e9 at signup: expected password_rejected/too_long, got %v", resp)
+	}
+	if _, err := as.getUserIDByEmail(ctx, "long@example.com"); err == nil {
+		t.Fatalf("a refused password must not create the user")
+	}
+	if resp := as.Signup(ctx, "long@example.com", atLimit, "Long Password", ip); resp["success"] != true {
+		t.Fatalf("36 x \u00e9 (72 bytes) should be accepted: %v", resp)
+	}
+	userID, err := as.getUserIDByEmail(ctx, "long@example.com")
+	if err != nil {
+		t.Fatalf("getUserIDByEmail failed: %v", err)
+	}
+	code, err := as.getLatestVerificationCode(ctx, userID, "email")
+	if err != nil {
+		t.Fatalf("getLatestVerificationCode failed: %v", err)
+	}
+	_ = as.VerifyEmail(ctx, "long@example.com", code)
+	if resp := as.Login(ctx, "long@example.com", tooLong, "dev1", ip); resp["error"] != "invalid_credentials" {
+		t.Fatalf("37 x \u00e9 at login: expected invalid_credentials, got %v", resp)
+	}
+	if resp := as.Login(ctx, "long@example.com", atLimit, "dev1", ip); resp["status"] != "authenticated" {
+		t.Fatalf("36 x \u00e9 at login: expected authenticated, got %v", resp)
+	}
+}
+
 // AUTH-04
 func TestSignupIPRateLimit(t *testing.T) {
 	as, err := newTestAuth(t)
