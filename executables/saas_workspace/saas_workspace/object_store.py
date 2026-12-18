@@ -8,7 +8,8 @@ IN: a folder, a link secret, a clock. OUT: files on disk and signed links.
 WHY: BP-SAAS keeps the exercise offline (no external calls); the export workflow itself is the library's.
 HOW ANOTHER PROJECT REUSES IT: in production pass a real boto3 S3 client to ComplianceManager instead.
 TOUCHES: the given folder (writes and deletes export files).
-WHEN/WHO: 2026-12-18, Claude Code session 6ba3ce59.
+WHEN/WHO: 2026-12-18, Claude Code session 6ba3ce59. Signature check on bytes and canonical export keys (PR 24
+  review 4981189388): 2026-12-18, Claude Code session 87be2f80.
 """
 from __future__ import annotations
 
@@ -20,7 +21,8 @@ import urllib.parse
 from pathlib import Path
 from typing import Callable
 
-_KEY_RE = re.compile(r"exports/[0-9a-f-]{36}\.(json|csv)")
+# An export's file key: exports/<export id as a canonical UUID>.<format> (tenant.export_owner reads the id).
+EXPORT_KEY_RE = re.compile(r"exports/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(json|csv)")
 
 
 class LocalObjectStore:
@@ -32,7 +34,7 @@ class LocalObjectStore:
         self._clock = clock or time.time
 
     def _path(self, key: str) -> Path:
-        if not _KEY_RE.fullmatch(key or ""):
+        if not EXPORT_KEY_RE.fullmatch(key or ""):
             raise ValueError("bad object key")
         return self.root / key.replace("/", "_")
 
@@ -69,6 +71,9 @@ class LocalObjectStore:
             path = self._path(key)
         except (TypeError, ValueError):
             return None
-        if exp < self._clock() or not hmac.compare_digest(self.sign(key, exp), sig or ""):
+        # Compared as bytes: hmac.compare_digest raises TypeError for a str with non-ASCII characters, and such a
+        # sig used to end the request with no answer instead of a 404 (PR 24 review 4981189388).
+        given = sig.encode("utf-8", "surrogatepass") if isinstance(sig, str) else b""
+        if exp < self._clock() or not hmac.compare_digest(self.sign(key, exp).encode("ascii"), given):
             return None
         return path.read_bytes() if path.is_file() else None

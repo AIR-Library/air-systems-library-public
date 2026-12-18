@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Team workspace</title>
 <!-- Page shell: WEB-FRAMEWORK (AIR prebuild prebuild:web:framework:v1, used once as BP-SAAS step 2 asks).
-     Every value is put on the page with textContent, never as HTML. 2026-12-18, Claude Code session 6ba3ce59. -->
+     Every value is put on the page with textContent, never as HTML. 2026-12-18, Claude Code session 6ba3ce59.
+     Review fixes (PR 24): see the script's first comment. 2026-12-18, Claude Code session 87be2f80. -->
 <style>
 .fw-site{--fw-ink:#112f2e;--fw-paper:#f7f5ec;--fw-accent:#ffca50;--fw-muted:#435b54;--fw-line:#bcc9bc;
   --fw-limit:74rem;--fw-edge:clamp(1.2rem,5vw,5rem);font:1rem/1.55 system-ui,sans-serif;background:var(--fw-paper);
@@ -83,6 +84,7 @@ ul.items li{border-top:1px solid var(--fw-line);padding:.5rem 0}
             <label>Email <input name="email" type="email" required></label>
             <label>Code from the email <input name="code" inputmode="numeric" required></label>
             <button>Confirm email</button>
+            <button type="button" class="secondary" id="resend">Send a new code</button>
           </form>
           <form id="login-form" class="row" aria-label="Sign in">
             <label>Email <input name="email" type="email" autocomplete="username" required></label>
@@ -162,31 +164,66 @@ ul.items li{border-top:1px solid var(--fw-line);padding:.5rem 0}
 </footer>
 <script>
 "use strict";
+// Review fixes (PR 24), 2026-12-18, Claude Code session 87be2f80:
+// - gen counts what the page shows: opening a workspace or signing out bumps it, and every answer is dropped when
+//   gen moved on while it was on its way, so a slow answer for workspace A never lands in B (review 4981189530).
+// - subId, the subscription the payment buttons act on, comes with the open workspace's billing, so the buttons
+//   survive a reload and never act on another workspace's plan (review 4981189538).
+// - pending keeps the Idempotency-Key of a write that got no answer; the same write sent again reuses it, so a
+//   retry cannot save twice. Any answer, or a changed payload, starts a new key (review 4981189517).
 const $ = (id) => document.getElementById(id);
-let current = null, lastSub = null;
-async function api(method, path, body, idem) {
+let current = null, gen = 0, meGen = 0, subId = null;
+const pending = {};
+const RETRY = "No answer from the server. Press the button again: the same request is resent, so nothing is saved twice.";
+function newKey() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (x) => x.toString(16).padStart(2, "0")).join("");
+}
+function keyFor(action, body) {
+  const text = JSON.stringify(body || {});
+  const p = pending[action];
+  if (p && p.text === text) return p.key;
+  pending[action] = {key: newKey(), text};
+  return pending[action].key;
+}
+async function api(method, path, body, action) {
   const headers = {"Content-Type": "application/json"};
-  if (idem) headers["Idempotency-Key"] = crypto.randomUUID();
-  const r = await fetch(path, {method, headers, body: method === "GET" ? undefined : JSON.stringify(body || {}),
-                               credentials: "same-origin"});
+  if (action) headers["Idempotency-Key"] = keyFor(action, body);
+  let r;
+  try {
+    r = await fetch(path, {method, headers, body: method === "GET" ? undefined : JSON.stringify(body || {}),
+                           credentials: "same-origin"});
+  } catch (e) {
+    return {status: 0, data: {error: "no_answer"}};      // the key stays pending: sending again is safe
+  }
+  if (action) delete pending[action];
   let data = null; try { data = await r.json(); } catch (e) {}
   return {status: r.status, data: data || {}};
 }
 function say(el, text, bad) { $(el).textContent = text; $(el).classList.toggle("bad", !!bad); }
 function form(id, fn) { $(id).addEventListener("submit", async (e) => { e.preventDefault();
-  await fn(Object.fromEntries(new FormData(e.target))); }); }
+  await fn(Object.fromEntries(new FormData(e.target)), e.target); }); }
 function item(list, text, tag) { const li = document.createElement("li"); li.textContent = text;
   if (tag) { const s = document.createElement("span"); s.className = "tag"; s.textContent = tag; li.append(s); }
   $(list).append(li); }
 const reasons = {plan_required: "This needs a paid plan.", forbidden: "Your role cannot do this.",
-  limit_reached: "Your plan's monthly limit is reached.", workspace_not_found: "Workspace not found."};
+  limit_reached: "Your plan's monthly limit is reached.", workspace_not_found: "Workspace not found.",
+  no_answer: "No answer from the server. Check your connection and try again.",
+  too_many_requests: "Too many requests. Wait a while and try again.",
+  export_failed: "The export failed. Please try again."};
 function why(r) { return reasons[r.data.error] || r.data.error || ("Error " + r.status); }
+function clearSpace() {
+  for (const l of ["note-list", "member-list", "audit-list"]) $(l).replaceChildren();
+  $("export-link").hidden = true; $("sim-row").hidden = true; subId = null;
+}
 
 async function refresh() {
+  const g = ++meGen;
   const r = await api("GET", "/api/me");
+  if (g !== meGen) return;                       // a newer refresh already ran
   const inside = r.status === 200;
   $("signed-out").hidden = inside; $("signed-in").hidden = !inside; $("spaces").hidden = !inside;
-  if (!inside) { $("space").hidden = true; current = null; return; }
+  if (!inside) { gen++; current = null; clearSpace(); say("space-status", ""); $("space").hidden = true; return; }
   $("me-email").textContent = r.data.user.email;
   $("space-list").replaceChildren();
   for (const w of r.data.workspaces) {
@@ -196,24 +233,32 @@ async function refresh() {
   }
 }
 async function openSpace(id) {
-  // Switching clears the previous workspace's data from the page first.
-  for (const l of ["note-list", "member-list", "audit-list"]) $(l).replaceChildren();
-  $("export-link").hidden = true; current = id; $("space").hidden = false;
+  const g = ++gen;                               // answers for an earlier load are dropped from here on
+  if (id !== current) say("space-status", "");
+  current = id; clearSpace(); $("space").hidden = false;
   const v = await api("GET", `/api/workspaces/${id}`);
+  if (g !== gen) return;
   if (v.status !== 200) { say("space-status", why(v), true); return; }
   $("space-h").textContent = v.data.name;
   $("space-meta").textContent = `Your role: ${v.data.role_label}. Plan: ${v.data.plan || "none"}.`;
   const n = await api("GET", `/api/workspaces/${id}/notes`);
+  if (g !== gen) return;
   for (const x of (n.data.notes || [])) item("note-list", x.title + " - " + x.body);
   const m = await api("GET", `/api/workspaces/${id}/members`);
+  if (g !== gen) return;
   for (const x of (m.data.members || [])) item("member-list", x.email, x.role_label);
   const b = await api("GET", `/api/workspaces/${id}/billing`);
+  if (g !== gen) return;
   $("plan-select").replaceChildren();
   for (const p of (b.data.plans || [])) { const o = document.createElement("option"); o.value = p.plan;
     o.textContent = `${p.label}: ${p.monthly_note_writes < 0 ? "unlimited" : p.monthly_note_writes} notes a month`;
     $("plan-select").append(o); }
   $("plan-now").textContent = `Current plan: ${b.data.plan || "none"} (${b.data.subscription_status || "no subscription"}).`;
+  const manage = b.data.manage;                  // only for someone who may manage billing
+  subId = manage && manage.simulator && manage.subscription_id ? manage.subscription_id : null;
+  $("sim-row").hidden = !subId;
   const a = await api("GET", `/api/workspaces/${id}/audit`);
+  if (g !== gen) return;
   if (a.status === 200) for (const e of a.data.events) item("audit-list", e.action, (e.new_value && e.new_value.result) || "");
   else item("audit-list", why(a));
   location.hash = "#space";
@@ -222,6 +267,11 @@ form("signup-form", async (d) => { const r = await api("POST", "/api/signup", d)
   say("account-status", r.status === 201 ? "Check your email for the code (in dev mode it is printed by the server)." : why(r), r.status !== 201); });
 form("verify-form", async (d) => { const r = await api("POST", "/api/verify", d);
   say("account-status", r.status === 200 ? "Email confirmed. Sign in." : why(r), r.status !== 200); });
+$("resend").addEventListener("click", async () => {
+  const email = $("verify-form").elements.namedItem("email").value;
+  if (!email) { say("account-status", "Type your email first.", true); return; }
+  const r = await api("POST", "/api/verify/resend", {email});
+  say("account-status", r.status === 202 ? "If that account is waiting for a code, a new one is on its way (in dev mode the server prints it)." : why(r), r.status !== 202); });
 form("login-form", async (d) => { const r = await api("POST", "/api/login", d);
   say("account-status", r.status === 200 ? "" : why(r), r.status !== 200); refresh(); });
 $("logout").addEventListener("click", async () => { await api("POST", "/api/logout"); refresh(); });
@@ -229,21 +279,32 @@ form("space-form", async (d) => { const r = await api("POST", "/api/workspaces",
   say("spaces-status", r.status === 201 ? "Workspace created." : why(r), r.status !== 201); refresh(); });
 form("accept-form", async (d) => { const r = await api("POST", "/api/invitations/accept", d);
   say("spaces-status", r.status === 200 ? "You joined the workspace." : why(r), r.status !== 200); refresh(); });
-form("note-form", async (d) => { const r = await api("POST", `/api/workspaces/${current}/notes`, d, true);
-  say("space-status", r.status === 201 ? "Saved." : why(r), r.status !== 201); if (r.status === 201) openSpace(current); });
-form("invite-form", async (d) => { const r = await api("POST", `/api/workspaces/${current}/members/invite`, d);
+form("note-form", async (d, f) => { const g = gen, id = current;
+  const r = await api("POST", `/api/workspaces/${id}/notes`, d, "note:" + id);
+  if (g !== gen) return;
+  if (r.status === 201) { f.reset(); say("space-status", "Saved."); openSpace(id); }
+  else say("space-status", r.status === 0 ? RETRY : why(r), true); });
+form("invite-form", async (d) => { const g = gen, id = current;
+  const r = await api("POST", `/api/workspaces/${id}/members/invite`, d);
+  if (g !== gen) return;
   say("space-status", r.status === 201 ? "Invitation sent." : why(r), r.status !== 201); });
-form("plan-form", async (d) => { const r = await api("POST", `/api/workspaces/${current}/billing/start`, d, true);
-  if (r.status === 201) { lastSub = r.data.subscription_id; $("sim-row").hidden = false;
-    say("space-status", "Plan started. It is unpaid until the payment goes through."); }
-  else say("space-status", why(r), true); });
+form("plan-form", async (d) => { const g = gen, id = current;
+  const r = await api("POST", `/api/workspaces/${id}/billing/start`, d, "plan:" + id);
+  if (g !== gen) return;
+  if (r.status === 201) { say("space-status", "Plan started. It is unpaid until the payment goes through."); openSpace(id); }
+  else say("space-status", r.status === 0 ? RETRY : why(r), true); });
 for (const b of document.querySelectorAll("#sim-row button")) b.addEventListener("click", async () => {
-  const r = await api("POST", `/api/workspaces/${current}/billing/simulate`, {subscription_id: lastSub, outcome: b.dataset.outcome});
-  say("space-status", r.status === 200 ? "Payment event: " + r.data.result : why(r), r.status !== 200); openSpace(current); });
-$("export-json").addEventListener("click", async () => {
-  const r = await api("POST", `/api/workspaces/${current}/export`, {format: "json"});
-  if (r.data.download) { const a = $("export-link"); a.href = r.data.download; a.hidden = false; }
-  say("space-status", r.data.download ? "Your export is ready." : why(r), !r.data.download); });
+  const g = gen, id = current, sub = subId;
+  if (!sub) return;
+  const r = await api("POST", `/api/workspaces/${id}/billing/simulate`, {subscription_id: sub, outcome: b.dataset.outcome});
+  if (g !== gen) return;
+  say("space-status", r.status === 200 ? "Payment event: " + r.data.result : why(r), r.status !== 200); openSpace(id); });
+$("export-json").addEventListener("click", async () => { const g = gen, id = current;
+  const r = await api("POST", `/api/workspaces/${id}/export`, {format: "json"});
+  if (g !== gen) return;                         // a link for another workspace is never shown here
+  const ok = r.status === 200 && !!r.data.download;
+  if (ok) { const a = $("export-link"); a.href = r.data.download; a.hidden = false; }
+  say("space-status", ok ? "Your export is ready." : why(r), !ok); });
 refresh();
 </script>
 </body>

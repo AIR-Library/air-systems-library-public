@@ -18,17 +18,21 @@ python -m saas_workspace            # http://127.0.0.1:8000/
 
 Dev mode (the default) prints the mail it would send (verification and invitation codes) in the terminal, and adds a
 "Simulate payment" button. No money moves and nothing leaves the machine. `SAAS_DEV_MODE=0` turns the simulator
-route off. Data goes to `./data` (`--data DIR` or `SAAS_DATA_DIR` to change it); set the `SAAS_*_SECRET` and
-`SAAS_AUTH_SECRET_KEY` variables so sessions survive a restart.
+route off. Data goes to `./data` (`--data DIR` or `SAAS_DATA_DIR` to change it). Secrets you do not set are made
+once and kept in `DATA/secrets.json` (readable by its owner only on Linux and macOS), so a restart keeps sign-ins,
+emailed codes and export links working; `SAAS_AUTH_SECRET_KEY`, `SAAS_JWT_SECRET`, `SAAS_WEBHOOK_SECRET`,
+`SAAS_LINK_SECRET` and `SAAS_INTERNAL_TOKEN` override them and are never written there. The payment simulator keeps
+its subscriptions in `DATA/payments_sim.db`, so a plan started before a restart can still be paid or cancelled.
 
 Run the tests: `python -m pytest tests -q` (CI runs them on every change: the `executables` job).
+`tests/test_e2e.py` proves the blueprint's checks; `tests/test_review_fixes.py` proves the fixes to PR 24's review.
 
 ## What it is made of
 
 | Part | Library system | What it does here |
 |---|---|---|
 | Page | WEB-FRAMEWORK (AIR `prebuild:web:framework:v1`) | the one page: skip link, one main region, responsive |
-| Who signed in | `auth_system` | sign-up, email code, password sign-in; this app keeps a server session in an HttpOnly cookie |
+| Who signed in | `auth_system` | sign-up, email code (a new one on request), password sign-in; this app keeps a server session in an HttpOnly cookie |
 | Which workspace | `organizations_teams` | workspaces, invitations, roles (Owner, Editor = admin, Reader = member) |
 | Who may act | `permissions_rbac` | each action's lowest role (`config.ACTIONS`); an action with no rule is denied |
 | Audit | `audit_logging` | one audit file per workspace: action, result, time; the actor as a random reference |
@@ -66,6 +70,8 @@ Step 1 (scope) is `saas_workspace/config.py`. Step 13 (a human reviews a tested 
 - Exports: pass a real S3 client instead of `object_store.LocalObjectStore`.
 - Put TLS in front and set `SAAS_SECURE_COOKIE=1`.
 - One lock serializes requests: correct, not fast. Run one process per data folder.
+- Slow clients are bounded (one read deadline per request, at most 64 connections at once), but a public listener
+  still needs a proxy that limits clients.
 - In the library but not wired here: two-factor sign-in, account deletion, OAuth sign-in.
 
 Made 2026-12-18 by a Claude Code session from AIR records `prebuild:bp:saas:v1` and `decision:prebuild-ladder-rule-2026-12-18`.

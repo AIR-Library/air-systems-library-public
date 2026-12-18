@@ -20,12 +20,16 @@ HOW ANOTHER PROJECT REUSES IT: keep this file and the systems; change config.ACT
 TOUCHES: SQLite files under settings.data_dir; process-wide state in three library modules (permissions_rbac's
   current user and database, health_checks' registry, billing_subscriptions' `stripe` name and
   quotas_rate_limiting's plan limits), so run ONE Workspace per process.
-LIMITS: one lock serializes requests (correct, not fast); mail goes to an outbox (wire a mailer to go live); account
-  deletion and two-factor sign-in are in the library but not wired here.
+LIMITS: one lock serializes requests (correct, not fast), and an action holds it from its checks through its effect
+  (authorized()); mail goes to an outbox (wire a mailer to go live); account deletion and two-factor sign-in are in
+  the library but not wired here.
 WHEN/WHO: 2026-12-18, Claude Code session 6ba3ce59 (owner: "Build BP-SAAS end to end as the first executable").
+  Review fixes for PR 24 (CodeRabbit, 19 comments): 2026-12-18, Claude Code session 87be2f80; each change names its
+  review comment id.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -33,6 +37,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import systems
@@ -41,6 +46,35 @@ from .payments_sim import SimulatedStripe
 from .tenant import WORKSPACE_ID_RE, TenantCell
 
 _ROLE_DECORATOR = {"member": "require_authenticated", "admin": "require_admin", "owner": "require_owner"}
+
+# bcrypt reads at most 72 bytes of a password and bcrypt 5 raises past that. auth_system limits passwords to 64
+# characters, not bytes, so 37 two-byte letters (74 bytes) used to crash sign-up and sign-in with no HTTP answer
+# (PR 24 review 4981189568). The workspace refuses them first. 2026-12-18, Claude Code session 87be2f80.
+BCRYPT_MAX_BYTES = 72
+
+NOTE_TITLE_MAX, NOTE_BODY_MAX = 200, 20000
+
+
+def _password_bytes(password: str) -> int | None:
+    """The password's length in UTF-8 bytes, or None when it cannot be encoded (a lone surrogate from JSON)."""
+    try:
+        return len(password.encode("utf-8"))
+    except UnicodeEncodeError:
+        return None
+
+
+def _note_problem(title, body, partial: bool) -> dict | None:
+    """The 400 answer for an invalid note, or None. One rule for creating and editing (PR 24 review 4981189608).
+    partial (an edit): a field left out (None) keeps its stored value, but at least one must be given.
+    2026-12-18, Claude Code session 87be2f80."""
+    if partial and title is None and body is None:
+        return {"error": "invalid_note", "reason": "nothing_to_change"}
+    if (title is not None or not partial) and not (isinstance(title, str) and title.strip()
+                                                   and len(title) <= NOTE_TITLE_MAX):
+        return {"error": "invalid_note", "reason": "title"}
+    if (body is not None or not partial) and not (isinstance(body, str) and len(body) <= NOTE_BODY_MAX):
+        return {"error": "invalid_note", "reason": "body"}
+    return None
 
 APP_SQL = """
 CREATE TABLE IF NOT EXISTS app_sessions (
@@ -63,6 +97,9 @@ class Workspace:
         self.settings = settings
         self.data = Path(settings.data_dir)
         self.data.mkdir(parents=True, exist_ok=True)
+        # Secrets not given are kept in the data folder, so a restart keeps emailed codes, export links and
+        # payment signing valid (PR 24 review 4981189373; config.Settings.resolve_secrets).
+        settings.resolve_secrets()
         self.sys = systems.load_all()
         self._lock = threading.RLock()
         self.outbox: list[dict] = []          # mail the service would send (dev: shown on the console)
@@ -91,13 +128,17 @@ class Workspace:
 
         # 6. retries: idempotency_keys
         idem = self.sys["idempotency_keys"]
+        self._idem_mod = idem
         self._idem_db = self._sqlite("idempotency.db")
         self.idem = idem.IdempotencyService(idem.SqlStore(self._idem_db))
 
-        # plans and payments: billing_subscriptions against the simulator; entitlements from signed events
+        # plans and payments: billing_subscriptions against the simulator; entitlements from signed events.
+        # The simulator keeps its subscriptions and event dates in the data folder, like a real provider keeps
+        # them across our restarts (PR 24 review 4981189549).
         ent = self.sys["stripe_webhook_entitlements"]
         billing = self.sys["billing_subscriptions"]
-        self.payments = SimulatedStripe(settings.webhook_secret, ent.sign_payload)
+        self.payments = SimulatedStripe(settings.webhook_secret, ent.sign_payload,
+                                        db_path=self.data / "payments_sim.db")
         billing.stripe = self.payments                       # the module's provider, swapped for the simulator
         self.billing = billing.BillingSystem(str(self.data / "billing.db"))
         # The library opens its billing database without check_same_thread; requests arrive on server threads
@@ -111,10 +152,15 @@ class Workspace:
             self.payments, user_exists=lambda wid: self.org_store.find_org(wid) is not None)
 
         # 5. limits: quotas_rate_limiting, per workspace (file database: the engine keeps one connection per thread)
+        # The engine reads the month from its clock in the check and again in the record; a note write freezes one
+        # instant for both (_quota_clock), so a write is counted in the month it was checked against even across
+        # UTC midnight at month end (PR 24 review 4981189601). wall_clock is an attribute so tests can move time.
         quotas = self.sys["quotas_rate_limiting"]
         self._quota_mod = quotas
         quotas.API_CALL_LIMITS.update(settings.plan_limits)
-        self.quotas = quotas.QuotaEngine(db_path=str(self.data / "quotas.db"))
+        self.wall_clock = lambda: datetime.now(timezone.utc)
+        self._quota_instant: datetime | None = None
+        self.quotas = quotas.QuotaEngine(db_path=str(self.data / "quotas.db"), clock=self._quota_clock)
 
         # readiness: health_checks, one check per required store
         hc = self.sys["health_checks"]
@@ -151,8 +197,14 @@ class Workspace:
         self.quotas._get_conn().execute("SELECT 1").fetchone()
         return {"status": "pass"}
 
+    def _quota_clock(self) -> datetime:
+        """The quota engine's clock: the instant frozen for the note write in progress, else now."""
+        return self._quota_instant or self.wall_clock()
+
     def _storage_check(self):
-        probe = self.data / ".ready-probe"
+        # One probe file per check: concurrent readiness requests used to share one name, and the second unlink
+        # failed, so /health said 503 while the service was fine (PR 24 review 4981189557).
+        probe = self.data / f".ready-probe-{secrets.token_hex(8)}"
         probe.write_text("ok")
         probe.unlink()
         return {"status": "pass"}
@@ -170,9 +222,13 @@ class Workspace:
                 except sqlite3.Error:
                     pass
             self.quotas.close()
+            self.payments.close()
 
     # ------------------------------------------------------------------------------------- 1. who signed in --
     def signup(self, email: str, password: str, name: str, ip: str):
+        size = _password_bytes(password)
+        if size is None or size > BCRYPT_MAX_BYTES:       # bcrypt would raise (review 4981189568)
+            return 400, {"error": "password_rejected", "reason": "invalid_characters" if size is None else "too_long"}
         with self._lock:
             r = self.auth.signup(email, password, name, ip)
         if r.get("error"):
@@ -187,8 +243,23 @@ class Workspace:
             return 400, {"error": r["error"]}
         return 200, {"status": "verified"}
 
+    def resend_code(self, email: str):
+        """A new email code for an unverified account (auth_system's resend_verification: at most 3 an hour per
+        email). The same answer whether or not the account exists. Why: a lost or expired code, or five wrong
+        tries, used to leave the account stuck, because the page had no way to ask again (PR 24 review
+        4981189373). 2026-12-18, Claude Code session 87be2f80."""
+        with self._lock:
+            r = self.auth.resend_verification(email)
+        if r.get("error"):
+            return 429, {"error": r["error"]}
+        return 202, {"status": "sent"}
+
     def login(self, email: str, password: str, ip: str):
         """Out: (status, body, raw session token or None). The token goes in an HttpOnly cookie, never in the body."""
+        size = _password_bytes(password)
+        if size is None or size > BCRYPT_MAX_BYTES:
+            # No stored password can be this long (sign-up refuses it), so the answer is a wrong password's.
+            return 401, {"error": "invalid_credentials"}, None
         with self._lock:
             r = self.auth.login(email, password, "web", ip)
             if r.get("status") != "authenticated":
@@ -261,9 +332,32 @@ class Workspace:
         ent = self.entitlements.get_entitlement(workspace_id)
         return ent["plan"] if ent.get("entitled") and ent.get("plan") in PLANS else None
 
-    def guard(self, user: dict | None, workspace_id: str, action: str):
+    def _plan_denied(self, workspace_id: str, feature: str | None):
+        """Step 4: (402, body) when the workspace's paid plan does not include the feature, else None."""
+        if feature is None:
+            return None
+        plan = self.plan_of(workspace_id)
+        if plan is None or feature not in PLANS[plan]["features"]:
+            return 402, {"error": "plan_required", "feature": feature}
+        return None
+
+    @contextlib.contextmanager
+    def authorized(self, user: dict | None, workspace_id: str, action: str, check_plan: bool = True):
+        """guard(), held: yields guard()'s (denied, membership, cell) and keeps the workspace lock until the caller's
+        block ends, so the action runs under the same lock as its checks.
+
+        Why: guard() used to release the lock before the caller acted, so a member removed in between could still
+        act, e.g. read notes written after the removal (CWE-367, PR 24 review 4981189580, major). Every membership
+        and role change takes this lock too, so none can land between the check and the effect. Every route that
+        acts on a workspace runs inside this block. 2026-12-18, Claude Code session 87be2f80."""
+        with self._lock:
+            yield self.guard(user, workspace_id, action, check_plan=check_plan)
+
+    def guard(self, user: dict | None, workspace_id: str, action: str, check_plan: bool = True):
         """Steps 1-4 for one action. Out: (None, membership, cell) when allowed, else ((status, body), None, None).
-        A missing rule denies; a non-member gets "not found", never a hint that the workspace exists."""
+        A missing rule denies; a non-member gets "not found", never a hint that the workspace exists.
+        check_plan=False skips step 4 for a caller that checks the plan itself (a retried note write replays its
+        first answer without one). Act on the result inside authorized(), never after this returns."""
         if user is None:
             return (401, {"error": "sign_in_required"}), None, None
         if not WORKSPACE_ID_RE.fullmatch(workspace_id or ""):
@@ -288,10 +382,9 @@ class Workspace:
                 self.rbac.set_current_user(None)
             if denied is not None:
                 return (403, {"error": "forbidden", "needs_role": ROLE_LABELS[min_role]}), None, None
-            if feature is not None:
-                plan = self.plan_of(workspace_id)
-                if plan is None or feature not in PLANS[plan]["features"]:
-                    return (402, {"error": "plan_required", "feature": feature}), None, None
+            refused = self._plan_denied(workspace_id, feature) if check_plan else None
+            if refused is not None:
+                return refused, None, None
             return None, m, self.cell(workspace_id)
 
     # -------------------------------------------------------------------------------------------- workspaces --
@@ -308,87 +401,116 @@ class Workspace:
         return 201, {"id": org.id, "name": org.name, "role": "owner"}
 
     def view(self, user, workspace_id: str):
-        denied, m, cell = self.guard(user, workspace_id, "workspace.view")
-        if denied:
-            return denied
-        ent = self.entitlements.get_entitlement(workspace_id)
-        plan = self.plan_of(workspace_id)
-        return 200, {"id": workspace_id, "name": cell.name, "role": m.role, "role_label": ROLE_LABELS[m.role],
-                     "plan": plan, "subscription_status": ent.get("status"),
-                     "features": PLANS[plan]["features"] if plan else []}
+        with self.authorized(user, workspace_id, "workspace.view") as (denied, m, cell):
+            if denied:
+                return denied
+            ent = self.entitlements.get_entitlement(workspace_id)
+            plan = self.plan_of(workspace_id)
+            return 200, {"id": workspace_id, "name": cell.name, "role": m.role, "role_label": ROLE_LABELS[m.role],
+                         "plan": plan, "subscription_status": ent.get("status"),
+                         "features": PLANS[plan]["features"] if plan else []}
 
     # ------------------------------------------------------------------------------------------------ notes --
     def list_notes(self, user, workspace_id: str):
-        denied, _m, cell = self.guard(user, workspace_id, "notes.read")
-        if denied:
-            return denied
-        return 200, {"notes": cell.list_notes()}
+        with self.authorized(user, workspace_id, "notes.read") as (denied, _m, cell):
+            if denied:
+                return denied
+            return 200, {"notes": cell.list_notes()}
 
     def _idempotent(self, user, workspace_id, key, method, path, body, operation):
         """Steps 5-6: run operation once per (workspace, user, Idempotency-Key); a retry replays the first answer and
-        spends no quota. Out: (status, body)."""
+        spends no quota. An operation that raises the library's OperationFailed((status, body)) did nothing: its key
+        stays free and that answer is returned unstored. Out: (status, body)."""
         scope = f"{workspace_id}:{user['id']}"
-        with self._lock:
-            r = self.idem.handle(scope, key, method, path, json.dumps(body, sort_keys=True), operation)
+        try:
+            with self._lock:
+                r = self.idem.handle(scope, key, method, path, json.dumps(body, sort_keys=True), operation)
+        except self._idem_mod.OperationFailed as refused:
+            return refused.args[0]
         return r["status"], json.loads(r["body"])
 
+    def _new_write_allowed(self, workspace_id: str) -> None:
+        """Step 4 for a note write, run inside its idempotent operation, so only a NEW write needs the paid plan: a
+        retry is answered from its first result before any operation runs, so a write saved before the plan lapsed
+        can still be recovered with its key (PR 24 review 4981189589). Raises the library's OperationFailed((402,
+        body)): nothing was done, so the key stays free. 2026-12-18, Claude Code session 87be2f80."""
+        refused = self._plan_denied(workspace_id, ACTIONS["notes.write"][1])
+        if refused is not None:
+            raise self._idem_mod.OperationFailed(refused)
+
     def create_note(self, user, workspace_id: str, title: str, body: str, idem_key: str | None, ip: str):
-        denied, _m, cell = self.guard(user, workspace_id, "notes.write")
-        if denied:
-            return denied
-        if not isinstance(title, str) or not title.strip() or len(title) > 200 or not isinstance(body, str) \
-                or len(body) > 20000:
-            return 400, {"error": "invalid_note"}
-        path = f"/api/workspaces/{workspace_id}/notes"
+        # check_plan=False: the plan is checked inside the operation, for a new write only (review 4981189589).
+        with self.authorized(user, workspace_id, "notes.write", check_plan=False) as (denied, _m, cell):
+            if denied:
+                return denied
+            problem = _note_problem(title, body, partial=False)
+            if problem:
+                return 400, problem
+            path = f"/api/workspaces/{workspace_id}/notes"
 
-        def operation():
-            plan = self.plan_of(workspace_id)
-            q_user = self._quota_mod.User(user_id=workspace_id, tier=plan or "none", ip=ip)
-            decision = self.quotas.check_request(q_user, endpoint=path)
-            if not decision.allowed:
-                cell.record(user["id"], "notes.create", f"refused:{decision.status_code}", "note")
-                return {"status": decision.status_code,
-                        "body": json.dumps({"error": "limit_reached", "detail": decision.body})}
-            note = cell.add_note(user["id"], title.strip(), body)
-            self.quotas.record_api_call(q_user, path, status_code=201)
-            cell.record(user["id"], "notes.create", "ok", "note", note["id"])
-            return {"status": 201, "body": json.dumps(note)}
+            def operation():
+                self._new_write_allowed(workspace_id)
+                plan = self.plan_of(workspace_id)
+                q_user = self._quota_mod.User(user_id=workspace_id, tier=plan or "none", ip=ip)
+                # One instant for the quota check and the record, so the write counts in the month it was checked
+                # against (review 4981189601).
+                self._quota_instant = self.wall_clock()
+                try:
+                    decision = self.quotas.check_request(q_user, endpoint=path)
+                    if not decision.allowed:
+                        cell.record(user["id"], "notes.create", f"refused:{decision.status_code}", "note")
+                        return {"status": decision.status_code,
+                                "body": json.dumps({"error": "limit_reached", "detail": decision.body})}
+                    note = cell.add_note(user["id"], title.strip(), body)
+                    self.quotas.record_api_call(q_user, path, status_code=201)
+                finally:
+                    self._quota_instant = None
+                cell.record(user["id"], "notes.create", "ok", "note", note["id"])
+                return {"status": 201, "body": json.dumps(note)}
 
-        return self._idempotent(user, workspace_id, idem_key, "POST", path, {"title": title, "body": body}, operation)
+            return self._idempotent(user, workspace_id, idem_key, "POST", path, {"title": title, "body": body},
+                                    operation)
 
-    def update_note(self, user, workspace_id: str, note_id: int, title: str, body: str, idem_key: str | None):
-        denied, _m, cell = self.guard(user, workspace_id, "notes.write")
-        if denied:
-            return denied
-        path = f"/api/workspaces/{workspace_id}/notes/{int(note_id)}"
+    def update_note(self, user, workspace_id: str, note_id: int, title: str | None, body: str | None,
+                    idem_key: str | None):
+        """An edit. A field left out (None) keeps its stored value; a given field follows the creation rules (PR 24
+        review 4981189608: an edit with no title used to store an empty one). Edits do not count toward the
+        monthly note limit, as before."""
+        with self.authorized(user, workspace_id, "notes.write", check_plan=False) as (denied, _m, cell):
+            if denied:
+                return denied
+            problem = _note_problem(title, body, partial=True)
+            if problem:
+                return 400, problem
+            path = f"/api/workspaces/{workspace_id}/notes/{int(note_id)}"
 
-        def operation():
-            note = cell.update_note(int(note_id), title, body)
-            if note is None:
-                return {"status": 404, "body": json.dumps({"error": "note_not_found"})}
-            cell.record(user["id"], "notes.update", "ok", "note", note_id)
-            return {"status": 200, "body": json.dumps(note)}
+            def operation():
+                self._new_write_allowed(workspace_id)
+                note = cell.update_note(int(note_id), title.strip() if title is not None else None, body)
+                if note is None:
+                    return {"status": 404, "body": json.dumps({"error": "note_not_found"})}
+                cell.record(user["id"], "notes.update", "ok", "note", note_id)
+                return {"status": 200, "body": json.dumps(note)}
 
-        return self._idempotent(user, workspace_id, idem_key, "PATCH", path, {"title": title, "body": body}, operation)
+            return self._idempotent(user, workspace_id, idem_key, "PATCH", path, {"title": title, "body": body},
+                                    operation)
 
     # ---------------------------------------------------------------------------------------------- members --
     def list_members(self, user, workspace_id: str):
-        denied, _m, _cell = self.guard(user, workspace_id, "members.list")
-        if denied:
-            return denied
-        with self._lock:
+        with self.authorized(user, workspace_id, "members.list") as (denied, _m, _cell):
+            if denied:
+                return denied
             members = []
             for m in self.org_store.list_memberships(workspace_id):
                 email, _role = self._member_info(workspace_id, int(m.user_id)) or ("", m.role)
                 members.append({"user_id": int(m.user_id), "email": email, "role": m.role,
                                 "role_label": ROLE_LABELS[m.role]})
-        return 200, {"members": members}
+            return 200, {"members": members}
 
     def invite(self, user, workspace_id: str, email: str, role: str):
-        denied, _m, cell = self.guard(user, workspace_id, "members.invite")
-        if denied:
-            return denied
-        with self._lock:
+        with self.authorized(user, workspace_id, "members.invite") as (denied, _m, cell):
+            if denied:
+                return denied
             try:
                 token = self.orgs.invite(self._org_user(user), workspace_id, email, role)
             except self._orgs_mod.OrgError as e:
@@ -410,80 +532,91 @@ class Workspace:
         return 200, {"workspace_id": m.org_id, "role": m.role}
 
     def change_role(self, user, workspace_id: str, member_id: int, role: str):
-        denied, _m, cell = self.guard(user, workspace_id, "members.change_role")
-        if denied:
-            return denied
-        with self._lock:
+        with self.authorized(user, workspace_id, "members.change_role") as (denied, _m, cell):
+            if denied:
+                return denied
             try:
                 m = self.orgs.change_role(self._org_user(user), workspace_id, str(int(member_id)), role)
             except self._orgs_mod.OrgError as e:
                 return e.status, {"error": e.code.lower()}
             cell.record(user["id"], "members.change_role", "ok", "membership", member_id)
-        return 200, {"user_id": int(m.user_id), "role": m.role}
+            return 200, {"user_id": int(m.user_id), "role": m.role}
 
     def remove_member(self, user, workspace_id: str, member_id: int):
-        denied, _m, cell = self.guard(user, workspace_id, "members.remove")
-        if denied:
-            return denied
-        with self._lock:
+        with self.authorized(user, workspace_id, "members.remove") as (denied, _m, cell):
+            if denied:
+                return denied
             try:
                 self.orgs.remove_member(self._org_user(user), workspace_id, str(int(member_id)))
             except self._orgs_mod.OrgError as e:
                 return e.status, {"error": e.code.lower()}
             cell.record(user["id"], "members.remove", "ok", "membership", member_id)
-        return 200, {"removed": int(member_id)}
+            return 200, {"removed": int(member_id)}
 
     # ---------------------------------------------------------------------------------- plans and payments --
+    @staticmethod
+    def _customer(workspace_id: str) -> str:
+        return "cus_" + workspace_id
+
     def billing_view(self, user, workspace_id: str):
-        denied, _m, _cell = self.guard(user, workspace_id, "billing.view")
-        if denied:
-            return denied
-        ent = self.entitlements.get_entitlement(workspace_id)
-        plans = [{"plan": k, "label": v["label"], "features": v["features"],
-                  "monthly_note_writes": self.settings.plan_limits.get(k, v["monthly_note_writes"])}
-                 for k, v in PLANS.items() if k in self.price_ids]
-        usage = self.quotas.get_usage(workspace_id)
-        return 200, {"plan": self.plan_of(workspace_id), "subscription_status": ent.get("status"),
-                     "current_period_end": ent.get("current_period_end"), "plans": plans, "usage": usage}
+        """The plan, usage and plans on offer. For a caller who may manage billing (the owner) also `manage`: the
+        workspace's latest subscription and whether the payment simulator is on, so the page shows the payment
+        controls for this workspace after a reload or a switch (PR 24 review 4981189538); null for everyone else."""
+        with self.authorized(user, workspace_id, "billing.view") as (denied, _m, _cell):
+            if denied:
+                return denied
+            ent = self.entitlements.get_entitlement(workspace_id)
+            plans = [{"plan": k, "label": v["label"], "features": v["features"],
+                      "monthly_note_writes": self.settings.plan_limits.get(k, v["monthly_note_writes"])}
+                     for k, v in PLANS.items() if k in self.price_ids]
+            usage = self.quotas.get_usage(workspace_id)
+            manage = None
+            if self.guard(user, workspace_id, "billing.manage")[0] is None:
+                row = self.billing.db.fetchone("SELECT stripe_subscription_id FROM subscriptions WHERE customer_id = ?"
+                                               " ORDER BY rowid DESC LIMIT 1", (self._customer(workspace_id),))
+                manage = {"subscription_id": row[0] if row else None, "simulator": self.settings.dev_mode}
+            return 200, {"plan": self.plan_of(workspace_id), "subscription_status": ent.get("status"),
+                         "current_period_end": ent.get("current_period_end"), "plans": plans, "usage": usage,
+                         "manage": manage}
 
     def start_plan(self, user, workspace_id: str, plan: str, idem_key: str | None):
-        denied, _m, cell = self.guard(user, workspace_id, "billing.manage")
-        if denied:
-            return denied
-        if plan not in self.price_ids or plan not in PLANS:
-            return 400, {"error": "unknown_plan"}
-        path = f"/api/workspaces/{workspace_id}/billing/start"
+        with self.authorized(user, workspace_id, "billing.manage") as (denied, _m, cell):
+            if denied:
+                return denied
+            if plan not in self.price_ids or plan not in PLANS:
+                return 400, {"error": "unknown_plan"}
+            path = f"/api/workspaces/{workspace_id}/billing/start"
 
-        def operation():
-            customer = "cus_" + workspace_id
-            self.payments.register_customer(customer, workspace_id)
-            r = self.billing.create_subscription(customer, plan)
-            if r.get("error"):
-                cell.record(user["id"], "billing.start", "failed", "subscription")
-                return {"status": 502, "body": json.dumps({"error": r["error"]})}
-            self.receive_webhook(*self.payments.created_event(r["subscription_id"]))
-            cell.record(user["id"], "billing.start", "pending_payment", "subscription", r["subscription_id"])
-            return {"status": 201, "body": json.dumps({"subscription_id": r["subscription_id"], "plan": plan,
-                                                       "status": "incomplete", "paid_features": False})}
+            def operation():
+                customer = self._customer(workspace_id)
+                self.payments.register_customer(customer, workspace_id)
+                r = self.billing.create_subscription(customer, plan)
+                if r.get("error"):
+                    cell.record(user["id"], "billing.start", "failed", "subscription")
+                    return {"status": 502, "body": json.dumps({"error": r["error"]})}
+                self.receive_webhook(*self.payments.created_event(r["subscription_id"]))
+                cell.record(user["id"], "billing.start", "pending_payment", "subscription", r["subscription_id"])
+                return {"status": 201, "body": json.dumps({"subscription_id": r["subscription_id"], "plan": plan,
+                                                           "status": "incomplete", "paid_features": False})}
 
-        return self._idempotent(user, workspace_id, idem_key, "POST", path, {"plan": plan}, operation)
+            return self._idempotent(user, workspace_id, idem_key, "POST", path, {"plan": plan}, operation)
 
     def simulate_payment(self, user, workspace_id: str, subscription_id: str, outcome: str):
         """Dev only: act as the paying customer at the provider (pay, fail_renewal, cancel). The resulting signed
         event goes through the same webhook path as a real provider's."""
         if not self.settings.dev_mode:
             return 404, {"error": "not_found"}
-        denied, _m, _cell = self.guard(user, workspace_id, "billing.manage")
-        if denied:
-            return denied
-        sub = self.payments.retrieve_subscription(subscription_id or "")
-        if not sub or sub.get("metadata", {}).get("user_id") != workspace_id:
-            return 404, {"error": "subscription_not_found"}
-        action = {"pay": self.payments.pay, "fail_renewal": self.payments.fail_renewal,
-                  "cancel": self.payments.cancel}.get(outcome)
-        if action is None:
-            return 400, {"error": "unknown_outcome"}
-        return self.receive_webhook(*action(subscription_id))
+        with self.authorized(user, workspace_id, "billing.manage") as (denied, _m, _cell):
+            if denied:
+                return denied
+            sub = self.payments.retrieve_subscription(subscription_id or "")
+            if not sub or sub.get("metadata", {}).get("user_id") != workspace_id:
+                return 404, {"error": "subscription_not_found"}
+            action = {"pay": self.payments.pay, "fail_renewal": self.payments.fail_renewal,
+                      "cancel": self.payments.cancel}.get(outcome)
+            if action is None:
+                return 400, {"error": "unknown_outcome"}
+            return self.receive_webhook(*action(subscription_id))
 
     def receive_webhook(self, payload: bytes, signature: str | None):
         """A payment event. Verified, deduplicated and ordered by stripe_webhook_entitlements; only a verified
@@ -506,34 +639,42 @@ class Workspace:
 
     # ------------------------------------------------------------------------------------- audit and export --
     def audit(self, user, workspace_id: str):
-        denied, _m, cell = self.guard(user, workspace_id, "audit.read")
-        if denied:
-            return denied
-        with self._lock:
+        with self.authorized(user, workspace_id, "audit.read") as (denied, _m, cell):
+            if denied:
+                return denied
             return 200, {"events": cell.audit_events()}
 
     def export(self, user, workspace_id: str, fmt: str):
-        denied, _m, cell = self.guard(user, workspace_id, "export.self")
-        if denied:
-            return denied
-        if fmt not in ("json", "csv"):
-            return 400, {"error": "unknown_format"}
-        with self._lock:
+        """The caller's own data as a file behind a signed link. 200 with the link when the export completed; 500
+        without a link when it failed (the template marks it failed and may already hold a link, PR 24 review
+        4981189618); 202 only while it is really pending (an asynchronous runner)."""
+        with self.authorized(user, workspace_id, "export.self") as (denied, _m, cell):
+            if denied:
+                return denied
+            if fmt not in ("json", "csv"):
+                return 400, {"error": "unknown_format"}
             status = cell.request_export(user["id"], fmt)
-        return 202 if status["status"] != "completed" else 200, {
-            "export_id": status["export_id"], "status": status["status"], "download": status.get("file_url")}
+        state = status["status"]
+        if state == "completed" and status.get("file_url"):
+            return 200, {"export_id": status["export_id"], "status": state, "download": status["file_url"]}
+        if state == "failed":
+            return 500, {"error": "export_failed", "export_id": status["export_id"], "status": state}
+        return 202, {"export_id": status["export_id"], "status": "pending"}
 
     def download(self, user, workspace_id: str, key: str, expires: str, sig: str):
-        """Out: (status, body bytes or error dict, content type)."""
+        """Out: (status, body bytes or error dict, content type). The membership and owner checks and the read run
+        under one lock (PR 24 review 4981189580)."""
         if user is None:
             return 401, {"error": "sign_in_required"}, None
-        if not WORKSPACE_ID_RE.fullmatch(workspace_id or "") or \
-                self.org_store.find_membership(workspace_id, str(user["id"])) is None:
+        if not WORKSPACE_ID_RE.fullmatch(workspace_id or ""):
             return 404, {"error": "not_found"}, None
-        cell = self.cell(workspace_id)
-        if cell.export_owner(key) != user["id"]:
-            return 404, {"error": "not_found"}, None
-        data = cell.objects.open_signed(key, expires, sig)
+        with self._lock:
+            if self.org_store.find_membership(workspace_id, str(user["id"])) is None:
+                return 404, {"error": "not_found"}, None
+            cell = self.cell(workspace_id)
+            if cell.export_owner(key) != user["id"]:
+                return 404, {"error": "not_found"}, None
+            data = cell.objects.open_signed(key, expires, sig)
         if data is None:
             return 404, {"error": "link_invalid_or_expired"}, None
         ctype = "application/json" if key.endswith(".json") else "text/csv"

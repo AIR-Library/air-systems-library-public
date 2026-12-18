@@ -11,7 +11,8 @@ WHY: BP-SAAS steps 6 and 7: audit events and data stay inside their tenant ("Lis
   (owner, 2026-10-26: "user will have their isolated databases for their data").
 HOW ANOTHER PROJECT REUSES IT: replace the notes table with the product's own records; keep one cell per tenant.
 TOUCHES: files under data/tenants/<id>/ (SQLite, export files).
-WHEN/WHO: 2026-12-18, Claude Code session 6ba3ce59.
+WHEN/WHO: 2026-12-18, Claude Code session 6ba3ce59. Review fixes (PR 24: compliance database URL, export keys,
+  partial note edits): 2026-12-18, Claude Code session 87be2f80.
 """
 from __future__ import annotations
 
@@ -23,11 +24,19 @@ import uuid
 from pathlib import Path
 
 from sqlalchemy import create_engine
+from sqlalchemy.engine import URL
 from sqlalchemy.orm import sessionmaker
 
-from .object_store import LocalObjectStore
+from .object_store import EXPORT_KEY_RE, LocalObjectStore
 
 WORKSPACE_ID_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def sqlite_url(path: Path) -> URL:
+    """A SQLAlchemy URL for a SQLite file, built from parts so the path is never parsed as URL text: in
+    "sqlite:///<path>" a "?" in the data folder's path started the query string, and every tenant then shared one
+    compliance file outside its own folder (PR 24 review 4981189494). 2026-12-18, Claude Code session 87be2f80."""
+    return URL.create("sqlite", database=str(path))
 
 NOTES_SQL = """
 CREATE TABLE IF NOT EXISTS notes (
@@ -74,8 +83,7 @@ class TenantCell:
 
         dec = systems["data_export_compliance"]
         self._dec = dec
-        engine = create_engine(f"sqlite:///{(self.dir / 'compliance.db').as_posix()}",
-                               connect_args={"check_same_thread": False})
+        engine = create_engine(sqlite_url(self.dir / "compliance.db"), connect_args={"check_same_thread": False})
         dec.Base.metadata.create_all(engine)
         self._engine = engine
         self._db_session = sessionmaker(bind=engine)()
@@ -144,10 +152,11 @@ class TenantCell:
             row = self.notes.execute("SELECT * FROM notes WHERE id = ?", (cur.lastrowid,)).fetchone()
         return dict(row)
 
-    def update_note(self, note_id: int, title: str, body: str) -> dict | None:
+    def update_note(self, note_id: int, title: str | None, body: str | None) -> dict | None:
+        """Change a note. A field given as None keeps its stored value. Out: the note, or None if there is none."""
         with self._lock:
-            cur = self.notes.execute("UPDATE notes SET title = ?, body = ?, updated_at = ? WHERE id = ?",
-                                     (title, body, int(time.time()), note_id))
+            cur = self.notes.execute("UPDATE notes SET title = COALESCE(?, title), body = COALESCE(?, body), "
+                                     "updated_at = ? WHERE id = ?", (title, body, int(time.time()), note_id))
             if cur.rowcount != 1:
                 return None
             return dict(self.notes.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone())
@@ -174,8 +183,10 @@ class TenantCell:
             return self.compliance.get_export_status(uuid.UUID(started["export_id"]))
 
     def export_owner(self, key: str) -> int | None:
-        """The user an export file belongs to, from its key (exports/<export id>.<format>), or None."""
-        m = re.fullmatch(r"exports/([0-9a-f-]{36})\.(json|csv)", key or "")
+        """The user an export file belongs to, from its key (exports/<export id>.<format>), or None.
+        Only a canonical UUID gets as far as the query: a 36-character run of hyphens used to reach uuid.UUID,
+        which raised, and the request got no answer (PR 24 review 4981189511)."""
+        m = EXPORT_KEY_RE.fullmatch(key or "")
         if not m:
             return None
         with self._lock:
