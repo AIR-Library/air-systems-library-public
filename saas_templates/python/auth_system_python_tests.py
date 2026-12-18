@@ -117,6 +117,26 @@ def test_signup_weak_password_too_long(auth_system):
     assert result['error'] == 'password_rejected'
     assert result['reason'] == 'too_long'
 
+# AUTH-19
+def test_password_over_72_bytes_is_refused_at_signup_and_login(auth_system):
+    """A password of 64 characters or fewer that is over 72 bytes in UTF-8 is refused, never crashed. 37 x "\u00e9"
+    is 37 characters and 74 bytes: signup answers too_long and stores nothing. With 36 x "\u00e9" (72 bytes, the most
+    bcrypt reads) as the real password, logging in with 37 x "\u00e9" is invalid_credentials, and the real one still
+    signs in. bcrypt 5 raised ValueError on both calls before the fix; a library that ignores bytes past 72 lets the
+    longer password sign in. In: the fixture. Out: assertions. Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac.
+    Touches: the fixture's in-memory SQLite database."""
+    too_long = '\u00e9' * 37    # 37 characters, 74 bytes
+    at_limit = '\u00e9' * 36    # 36 characters, 72 bytes
+    result = auth_system.signup('long@example.com', too_long, 'Long Password', '127.0.0.1')
+    assert result == {'error': 'password_rejected', 'reason': 'too_long'}
+    result = auth_system.signup('long@example.com', at_limit, 'Long Password', '127.0.0.1')
+    assert result['status'] == 'pending_verification'     # the refused signup stored no user
+    auth_system.verify_email('long@example.com', _sent_code(auth_system, 'long@example.com'))
+    result = auth_system.login('long@example.com', too_long, 'device123', '192.168.1.1')
+    assert result == {'error': 'invalid_credentials'}
+    result = auth_system.login('long@example.com', at_limit, 'device123', '192.168.1.1')
+    assert result['status'] == 'authenticated'
+
 # AUTH-03
 # [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] Changed for the amended AUTH-03: checks run too_short, too_long,
 # blocklisted and the first failure wins, so the old short blocklisted passwords ("password", "SaasAuth") are

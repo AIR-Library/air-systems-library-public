@@ -280,6 +280,13 @@ class AuthSystem:
         return bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt(rounds=self.bcrypt_rounds)).decode('utf-8')
 
     def _verify_password(self, password: str, password_hash: str) -> bool:
+        """True when the password matches the stored bcrypt hash.
+
+        In: the typed password and the stored hash. Out: True or False. A password over PASSWORD_MAX_BYTES is
+        False without calling bcrypt: signup never stores one, and bcrypt 5 raises ValueError on it (it crashed
+        login). Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac. Touches nothing."""
+        if self._utf8_length(password) > self.PASSWORD_MAX_BYTES:
+            return False
         return bcrypt.checkpw(password.encode('utf-8'), password_hash.encode('utf-8'))
 
     def _generate_verification_code(self, length: int = 6) -> str:
@@ -339,6 +346,18 @@ class AuthSystem:
         "qwertyuiopasdfghjkl", "iloveyouiloveyou", "letmeinletmeinletmein", "aaaaaaaaaaaaaaa",
     ])
     SERVICE_NAME = "SaasAuth"
+    # bcrypt reads at most 72 bytes of a password: bcrypt 5 raises ValueError past that, and older versions ignore
+    # the rest. The 64-character rule counts characters, so 37 two-byte letters ("\u00e9" x 37, 74 bytes) passed it and
+    # then crashed signup and login. AUTH-19, 2026-12-18, Claude Code session df5d15ac.
+    PASSWORD_MAX_BYTES = 72
+
+    @staticmethod
+    def _utf8_length(password: str) -> int:
+        """The password's length in UTF-8 bytes, the unit of bcrypt's 72-byte limit.
+
+        In: the password. Out: the byte count. A lone surrogate counts as its 3 bytes ('surrogatepass'), so this
+        never raises. Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac. Touches nothing."""
+        return len(password.encode('utf-8', 'surrogatepass'))
 
     def _password_rejection(self, password: str, email: str, name: str) -> Optional[str]:
         """The reason a signup password is rejected, or None if it is accepted.
@@ -347,10 +366,14 @@ class AuthSystem:
         "blocklisted" (in the bundled list, or equal to the email, the name or the service name, ignoring
         case), or None. Checks run in that order and the first failure wins.
         Why: AUTH-03 as amended 2026-11-10 (NIST SP 800-63B rules in docs/specs/auth_system.md).
-        2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches nothing."""
+        2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches nothing.
+        [2026-12-18, Claude Code session df5d15ac] AUTH-19: "too_long" also covers a password of 64 characters or
+        fewer that is over 72 bytes in UTF-8 (PASSWORD_MAX_BYTES), the most bcrypt reads."""
         if len(password) < 15:
             return "too_short"
         if len(password) > 64:
+            return "too_long"
+        if self._utf8_length(password) > self.PASSWORD_MAX_BYTES:
             return "too_long"
         lowered = password.lower()
         if (lowered in self.PASSWORD_BLOCKLIST or lowered == email.lower()
@@ -366,7 +389,9 @@ class AuthSystem:
         [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] Password checks run too_short, too_long, blocklisted (AUTH-03 as amended) and the code is sent
         through the injected email_sender (AUTH-01). [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] Phase B.2
         (AUTH-16): only the code's HMAC-SHA256 is stored. Touches: SQLite, the email sender.
-        [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] spec d270fa3: keyed HMAC for stored secrets: each stored or compared secret is now HMAC-SHA256 under AUTH_SECRET_KEY (was a plain SHA-256)."""
+        [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] spec d270fa3: keyed HMAC for stored secrets: each stored or compared secret is now HMAC-SHA256 under AUTH_SECRET_KEY (was a plain SHA-256).
+        [2026-12-18, Claude Code session df5d15ac] AUTH-19: a password over 72 bytes in UTF-8 is refused as too_long
+        before bcrypt runs (bcrypt 5 raised ValueError on it and the signup crashed)."""
         decision_points = []
         # rate_limit_ip_24h
         if self._is_rate_limited(ip, ip, 'signup'):
@@ -568,7 +593,9 @@ class AuthSystem:
         session's refresh_token (it returned none, so token_refresh could never be used) and stores only its
         HMAC-SHA256; the MFA challenge stores only the expected code's HMAC-SHA256.
         Touches: SQLite (users read; sessions, verification_codes, rate_limit_log, audit_log, why_chain_log).
-        [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] spec d270fa3: keyed HMAC for stored secrets: each stored or compared secret is now HMAC-SHA256 under AUTH_SECRET_KEY (was a plain SHA-256)."""
+        [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] spec d270fa3: keyed HMAC for stored secrets: each stored or compared secret is now HMAC-SHA256 under AUTH_SECRET_KEY (was a plain SHA-256).
+        [2026-12-18, Claude Code session df5d15ac] AUTH-19: a password over 72 bytes in UTF-8 is a wrong password
+        (invalid_credentials, counted toward the limit) and bcrypt is not called; it used to raise and crash login."""
         decision_points = []
         # rate_limit (5 failed per 15min per ip/user)
         if self._is_rate_limited(ip, email, 'login'):
