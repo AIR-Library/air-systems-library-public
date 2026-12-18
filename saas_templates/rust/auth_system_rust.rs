@@ -729,16 +729,19 @@ impl AuthSystem {
             .conn
             .query_row("SELECT id, password_hash, email_verified_at, status FROM users WHERE email = ?1", params![email], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .optional()?;
-        // AUTH-19 (2026-12-18, Claude Code session df5d15ac): a password over MAX_PASSWORD_BYTES is a wrong
-        // password without calling bcrypt (which would compare only its first 72 bytes). It is skipped for known
-        // and unknown emails alike, so response time still reveals no account.
+        // AUTH-19: only the password's first MAX_PASSWORD_BYTES (72) bytes are compared, which is all bcrypt ever
+        // read. Signup refuses longer passwords, but an account made before that rule can hold one, stored under
+        // bcrypt's silent cut; refusing it here would lock that account out, and the library has no way to redeem
+        // a reset. The cut is on bytes, as bcrypt's was, so it may split a character; known and unknown emails get
+        // the same bcrypt work. 2026-12-18, Claude Code session df5d15ac; changed the same day, Claude Code session
+        // f85a20fc: it refused such passwords, which locked old accounts out (review of PR 25).
+        let pw = &req.password.as_bytes()[..req.password.len().min(MAX_PASSWORD_BYTES)];
         let ok = match &row {
-            _ if req.password.len() > MAX_PASSWORD_BYTES => false,
-            Some((_, Some(h), _, _)) => verify(&req.password, h).unwrap_or(false),
+            Some((_, Some(h), _, _)) => verify(pw, h).unwrap_or(false),
             _ => {
                 // same bcrypt work for unknown emails, so response time does not reveal accounts
                 let dummy = self.dummy_hash.get_or_init(|| hash("timing-equaliser-not-a-password", self.bcrypt_cost).unwrap_or_default());
-                let _ = verify(&req.password, dummy);
+                let _ = verify(pw, dummy);
                 false
             }
         };

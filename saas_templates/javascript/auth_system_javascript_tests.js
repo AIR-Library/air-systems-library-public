@@ -103,23 +103,30 @@ describe('Auth System Tests', () => {
   });
 
   // AUTH-19
-  // 2026-12-18, Claude Code session df5d15ac: a password of 64 characters or fewer that is over 72 bytes in UTF-8 is
-  // refused, never crashed. 37 x "\u00e9" (37 characters, 74 bytes) is too_long at signup and stores nothing; with
-  // 36 x "\u00e9" (72 bytes, the most bcrypt reads) as the real password, logging in with 37 x "\u00e9" is
-  // invalid_credentials, and the real one still signs in. bcryptjs reads only 72 bytes, so before the fix signup took
-  // the longer password and it signed in.
-  test('password over 72 bytes is refused at signup and login', async () => {
-    const email = 'long@example.com';
+  // 2026-12-18, Claude Code session df5d15ac; changed the same day, Claude Code session f85a20fc (review of PR 25):
+  // signup refuses a password of 64 characters or fewer that is over 72 bytes in UTF-8; login checks only its first
+  // 72 bytes, as bcrypt always did, so an account stored under bcrypt's old silent cut still signs in. 37 x "\u00e9"
+  // (37 characters, 74 bytes) is too_long at signup and stores nothing. A verified account whose stored hash is bcrypt
+  // of its first 72 bytes (an account made before the rule) signs in with all 74 bytes; an account with another
+  // password answers invalid_credentials. Nothing throws. Login used to refuse such passwords, locking old accounts out.
+  test('password over 72 bytes: too_long at signup, first 72 bytes checked at login', async () => {
+    const db = await dbPromise;
     const longIp = '203.0.113.19';
     const tooLong = '\u00e9'.repeat(37); // 37 characters, 74 bytes
-    const atLimit = '\u00e9'.repeat(36); // 36 characters, 72 bytes
-    const refused = await signup(email, tooLong, 'Long Password', longIp);
+    const refused = await signup('long@example.com', tooLong, 'Long Password', longIp);
     expect([refused.status, refused.error, refused.reason]).toEqual([400, 'password_rejected', 'too_long']);
-    expect((await signup(email, atLimit, 'Long Password', longIp)).status).toBe('pending_verification');
-    await verify_email(email, emailedCode(email));
-    const wrong = await login(email, tooLong, device, longIp);
-    expect([wrong.status, wrong.error]).toEqual([401, 'invalid_credentials']);
-    expect((await login(email, atLimit, device, longIp)).status).toBe('authenticated');
+    expect((await db.get('SELECT COUNT(*) AS n FROM users WHERE email = ?', ['long@example.com'])).n).toBe(0);
+    for (const email of ['legacy@example.com', 'other@example.com']) {
+      expect((await signup(email, 'StrongPassword123456', 'Long Password', longIp)).status).toBe('pending_verification');
+      await verify_email(email, emailedCode(email));
+    }
+    // An account made before the rule: the old code stored bcrypt of the password's first 72 bytes, which are
+    // 36 x "\u00e9" (bcryptjs takes a string, and reads only its first 72 bytes anyway).
+    const legacyHash = require('bcryptjs').hashSync('\u00e9'.repeat(36), 4);
+    await db.run('UPDATE users SET password_hash = ? WHERE email = ?', [legacyHash, 'legacy@example.com']);
+    expect((await login('legacy@example.com', tooLong, device, longIp)).status).toBe('authenticated');
+    const other = await login('other@example.com', tooLong, device, longIp);
+    expect([other.status, other.error]).toEqual([401, 'invalid_credentials']);
   });
 
   // AUTH-04

@@ -118,34 +118,36 @@ namespace AuthSystemTests
 
         // AUTH-19
         /// <summary>
-        /// A password of 64 characters or fewer that is over 72 bytes in UTF-8 is refused, never crashed: 37 x "\u00e9"
-        /// (37 characters, 74 bytes) is password_rejected too_long at signup and stores nothing. With 36 x "\u00e9" (72
-        /// bytes, the most bcrypt reads) as the real password, logging in with 37 x "\u00e9" is invalid_credentials, and
-        /// the real one still signs in. Before the fix BCrypt.Net read only the first 72 bytes, so signup took the longer
-        /// password and it signed in. In: none. Out: assertions. Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac.
+        /// Signup refuses a password of 64 characters or fewer that is over 72 bytes in UTF-8; login checks only its
+        /// first 72 bytes, as bcrypt always did, so an account stored under bcrypt's old silent cut still signs in.
+        /// 37 x "\u00e9" (37 characters, 74 bytes) is password_rejected too_long at signup and stores nothing. A verified
+        /// account whose stored hash is bcrypt of its first 72 bytes (an account made before the rule) signs in with all
+        /// 74 bytes; an account with another password answers invalid_credentials. Nothing throws. In: none.
+        /// Out: assertions. Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac; changed the same day, Claude Code
+        /// session f85a20fc: login refused such passwords, which locked old accounts out (review of PR 25).
         /// Touches: the in-memory database and cache.
         /// </summary>
         [Fact]
-        public async Task Password_Over72Bytes_RefusedAtSignupAndLogin()
+        public async Task Password_Over72Bytes_RefusedAtSignup_CutTo72BytesAtLogin()
         {
             var tooLong = new string('\u00e9', 37);   // 37 characters, 74 bytes
-            var atLimit = new string('\u00e9', 36);   // 36 characters, 72 bytes
             var refused = await CreateService().SignupAsync("long@example.com", tooLong, "Long Password", "203.0.113.119");
             Assert.Equal("password_rejected", ((dynamic)refused).error);
             Assert.Equal("too_long", ((dynamic)refused).reason);
             using (var db = CreateDb())
                 Assert.False(await db.Users.AnyAsync(), "a refused password creates no user");
-            var accepted = await CreateService().SignupAsync("long@example.com", atLimit, "Long Password", "203.0.113.119");
-            Assert.Equal("pending_verification", ((dynamic)accepted).status);
             using (var db = CreateDb())
             {
-                (await db.Users.SingleAsync(u => u.Email == "long@example.com")).Status = "verified";
+                // An account made before the rule: the old code stored bcrypt of the password's first 72 bytes, which
+                // are 36 x "\u00e9" (BCrypt.Net takes a string, and reads only its first 72 bytes anyway).
+                db.Users.Add(new User { Email = "legacy@example.com", PasswordHash = BCrypt.Net.BCrypt.HashPassword(new string('\u00e9', 36)), Status = "verified" });
+                db.Users.Add(new User { Email = "other@example.com", PasswordHash = BCrypt.Net.BCrypt.HashPassword("ThisIsAVeryLongPassword123!"), Status = "verified" });
                 await db.SaveChangesAsync();
             }
-            var wrong = await CreateService().LoginAsync("long@example.com", tooLong, "device1", "127.0.0.1");
-            Assert.Equal("invalid_credentials", ((dynamic)wrong).error);
-            var right = await CreateService().LoginAsync("long@example.com", atLimit, "device1", "127.0.0.1");
-            Assert.Equal("authenticated", ((dynamic)right).status);
+            var legacy = await CreateService().LoginAsync("legacy@example.com", tooLong, "device1", "127.0.0.1");
+            Assert.Equal("authenticated", ((dynamic)legacy).status);
+            var other = await CreateService().LoginAsync("other@example.com", tooLong, "device1", "127.0.0.1");
+            Assert.Equal("invalid_credentials", ((dynamic)other).error);
         }
 
         // AUTH-04

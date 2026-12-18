@@ -282,12 +282,14 @@ class AuthSystem:
     def _verify_password(self, password: str, password_hash: str) -> bool:
         """True when the password matches the stored bcrypt hash.
 
-        In: the typed password and the stored hash. Out: True or False. A password over PASSWORD_MAX_BYTES is
-        False without calling bcrypt: signup never stores one, and bcrypt 5 raises ValueError on it (it crashed
-        login). Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac. Touches nothing."""
-        if self._utf8_length(password) > self.PASSWORD_MAX_BYTES:
-            return False
-        return bcrypt.checkpw(password.encode('utf-8'), password_hash.encode('utf-8'))
+        In: the typed password and the stored hash. Out: True or False. Only the password's first
+        PASSWORD_MAX_BYTES (72) bytes in UTF-8 are compared, which is all bcrypt ever read. Signup refuses longer
+        passwords, but an account made before that rule can hold one, stored under bcrypt's silent 72-byte cut;
+        refusing it here would lock that account out, and the library has no way to redeem a reset. Cutting the
+        bytes here also keeps bcrypt 5, which raises ValueError past 72 bytes, from crashing login.
+        Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac. Changed the same day, Claude Code session f85a20fc:
+        it refused such passwords, which locked old accounts out (review of PR 25). Touches nothing."""
+        return bcrypt.checkpw(password.encode('utf-8')[:self.PASSWORD_MAX_BYTES], password_hash.encode('utf-8'))
 
     def _generate_verification_code(self, length: int = 6) -> str:
         return ''.join(secrets.choice('0123456789') for _ in range(length))
@@ -594,8 +596,9 @@ class AuthSystem:
         HMAC-SHA256; the MFA challenge stores only the expected code's HMAC-SHA256.
         Touches: SQLite (users read; sessions, verification_codes, rate_limit_log, audit_log, why_chain_log).
         [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] spec d270fa3: keyed HMAC for stored secrets: each stored or compared secret is now HMAC-SHA256 under AUTH_SECRET_KEY (was a plain SHA-256).
-        [2026-12-18, Claude Code session df5d15ac] AUTH-19: a password over 72 bytes in UTF-8 is a wrong password
-        (invalid_credentials, counted toward the limit) and bcrypt is not called; it used to raise and crash login."""
+        [2026-12-18, Claude Code session f85a20fc] AUTH-19: only the password's first 72 bytes in UTF-8 are checked,
+        as bcrypt always did, so an account stored under bcrypt's old silent cut still signs in; a longer password
+        used to raise ValueError in bcrypt 5 and crash login."""
         decision_points = []
         # rate_limit (5 failed per 15min per ip/user)
         if self._is_rate_limited(ip, email, 'login'):

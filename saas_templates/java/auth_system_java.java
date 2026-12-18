@@ -840,12 +840,14 @@ public class AuthSystem {
 
     /**
      * True when the password matches the user's stored bcrypt hash. In: the user id and the typed password. Out: true
-     * or false. A password over PASSWORD_MAX_BYTES is false without calling bcrypt: signup never stores one, and
-     * jBCrypt would compare only its first 72 bytes. Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19).
-     * Touches: users (read).
+     * or false. Only the password's first PASSWORD_MAX_BYTES (72) bytes in UTF-8 count, which is all bcrypt ever read:
+     * the full password is passed because jBCrypt takes only a String and itself reads just its first 72 bytes.
+     * Signup refuses longer passwords, but an account made before that rule can hold one, stored under jBCrypt's
+     * silent cut; refusing it here would lock that account out, and the library has no way to redeem a reset.
+     * Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19); changed the same day, Claude Code session f85a20fc:
+     * it refused such passwords, which locked old accounts out (review of PR 25). Touches: users (read).
      */
     private static boolean checkPassword(long userId, String password) throws SQLException {
-        if (password.getBytes(StandardCharsets.UTF_8).length > PASSWORD_MAX_BYTES) return false;
         try (PreparedStatement ps = conn.prepareStatement("SELECT password_hash FROM users WHERE id = ?")) {
             ps.setLong(1, userId);
             ResultSet rs = ps.executeQuery();

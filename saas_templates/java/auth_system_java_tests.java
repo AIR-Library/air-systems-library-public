@@ -141,28 +141,42 @@ public class AuthSystemTests {
     }
 
     /**
-     * A password of 64 characters or fewer that is over 72 bytes in UTF-8 is refused, never crashed: 37 x "\u00e9"
-     * (37 characters, 74 bytes) is password_rejected too_long at signup and stores nothing. With 36 x "\u00e9" (72
-     * bytes, the most bcrypt reads) as the real password, logging in with 37 x "\u00e9" is invalid_credentials, and the
-     * real one still signs in. Before the fix jBCrypt read only the first 72 bytes, so signup took the longer password
-     * and it signed in. In: none. Out: assertions. Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac.
-     * Touches: the shared in-memory database.
+     * Signup refuses a password of 64 characters or fewer that is over 72 bytes in UTF-8; login checks only its first
+     * 72 bytes, as bcrypt always did, so an account stored under bcrypt's old silent cut still signs in. 37 x "\u00e9"
+     * (37 characters, 74 bytes) is password_rejected too_long at signup and stores nothing. A verified account whose
+     * stored hash is bcrypt of its first 72 bytes (an account made before the rule) signs in with all 74 bytes; an
+     * account with another password answers invalid_credentials. Nothing throws. In: none. Out: assertions.
+     * Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac; changed the same day, Claude Code session f85a20fc: login
+     * refused such passwords, which locked old accounts out (review of PR 25). Touches: the shared in-memory database.
      */
     // AUTH-19
     @Test
     public void testPasswordOver72BytesRefused() {
         String tooLong = "\u00e9".repeat(37);   // 37 characters, 74 bytes
-        String atLimit = "\u00e9".repeat(36);   // 36 characters, 72 bytes
         Map<String, Object> res = AuthSystem.signup("long@example.com", tooLong, "Long Password", "1.2.19.19");
         assertEquals("password_rejected", res.get("error"), String.valueOf(res));
         assertEquals("too_long", res.get("reason"));
-        res = AuthSystem.signup("long@example.com", atLimit, "Long Password", "1.2.19.19");
-        assertEquals("pending_verification", res.get("status"), "the refused signup stored no user: " + res);
-        AuthSystem.verifyEmail("long@example.com", extractCodeFromEmail("long@example.com"));
-        res = AuthSystem.login("long@example.com", tooLong, "device19", "1.2.19.19");
-        assertEquals("invalid_credentials", res.get("error"), String.valueOf(res));
-        res = AuthSystem.login("long@example.com", atLimit, "device19", "1.2.19.19");
+        assertEquals("0", queryString("SELECT COUNT(*) FROM users WHERE email = ?", "long@example.com"),
+                "the refused signup stored no user");
+        for (String email : new String[] {"legacy19@example.com", "other19@example.com"}) {
+            assertEquals("pending_verification", AuthSystem.signup(email, "StrongPassword123456", "Long", "1.2.19.19").get("status"));
+            AuthSystem.verifyEmail(email, extractCodeFromEmail(email));
+        }
+        // An account made before the rule: the old code stored bcrypt of the password's first 72 bytes, which are
+        // 36 x "\u00e9" (jBCrypt takes a String, and reads only its first 72 bytes anyway).
+        String legacyHash = org.mindrot.jbcrypt.BCrypt.hashpw("\u00e9".repeat(36), org.mindrot.jbcrypt.BCrypt.gensalt(4));
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:h2:mem:authdb;DB_CLOSE_DELAY=-1");
+             java.sql.PreparedStatement ps = conn.prepareStatement("UPDATE users SET password_hash = ? WHERE email = ?")) {
+            ps.setString(1, legacyHash);
+            ps.setString(2, "legacy19@example.com");
+            assertEquals(1, ps.executeUpdate());
+        } catch (java.sql.SQLException e) {
+            throw new AssertionError(e);
+        }
+        res = AuthSystem.login("legacy19@example.com", tooLong, "device19", "1.2.19.19");
         assertEquals("authenticated", res.get("status"), String.valueOf(res));
+        res = AuthSystem.login("other19@example.com", tooLong, "device19", "1.2.19.19");
+        assertEquals("invalid_credentials", res.get("error"), String.valueOf(res));
     }
 
     // AUTH-04

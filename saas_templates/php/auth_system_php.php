@@ -273,13 +273,16 @@ class AuthSystem {
     }
     private static function hashPassword(string $pwd): string { return password_hash($pwd, PASSWORD_BCRYPT); }
     /**
-     * True when the password matches the stored bcrypt hash. A password over PASSWORD_MAX_BYTES is false without
-     * calling bcrypt: signup never stores one, and password_verify() would compare only its first 72 bytes.
-     * Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19). Touches: nothing.
+     * True when the password matches the stored bcrypt hash. Only the password's first PASSWORD_MAX_BYTES (72) bytes
+     * are compared (substr counts bytes), which is all bcrypt ever read. Signup refuses longer passwords, but an
+     * account made before that rule can hold one, stored under password_hash()'s silent cut; refusing it here would
+     * lock that account out, and the library has no way to redeem a reset. password_verify() reads 72 bytes today;
+     * cutting here keeps that true if PHP ever refuses longer input. Changed 2026-12-18, Claude Code session df5d15ac
+     * (AUTH-19); changed the same day, Claude Code session f85a20fc: it refused such passwords, which locked old
+     * accounts out (review of PR 25). Touches: nothing.
      */
     private static function verifyPassword(string $pwd, string $hash): bool {
-        if (strlen($pwd) > self::PASSWORD_MAX_BYTES) return false;
-        return password_verify($pwd, $hash);
+        return password_verify(substr($pwd, 0, self::PASSWORD_MAX_BYTES), $hash);
     }
     private static function base32Decode(string $b32): string {
         $b32 = strtoupper($b32);

@@ -540,10 +540,13 @@ namespace AuthSystem
             }
 
             var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == normalizedEmail);
-            // AUTH-19 (2026-12-18, Claude Code session df5d15ac): a password over PasswordMaxBytes is a wrong password,
-            // refused before bcrypt, which would compare only its first 72 bytes. Signup never stores one.
+            // AUTH-19: only the password's first PasswordMaxBytes (72) bytes in UTF-8 count, which is all bcrypt ever
+            // read: the full password is passed because BCrypt.Net takes only a string and itself reads just its
+            // first 72 bytes. Signup refuses longer passwords, but an account made before that rule can hold one,
+            // stored under BCrypt.Net's silent cut; refusing it here would lock that account out, and the library has
+            // no way to redeem a reset. 2026-12-18, Claude Code session df5d15ac; changed the same day, Claude Code
+            // session f85a20fc: it refused such passwords, which locked old accounts out (review of PR 25).
             if (user == null || user.Status != "verified" || string.IsNullOrEmpty(user.PasswordHash) ||
-                Encoding.UTF8.GetByteCount(password ?? string.Empty) > PasswordMaxBytes ||
                 !BCrypt.Net.BCrypt.Verify(password ?? string.Empty, user.PasswordHash))
             {
                 IncrementCounter(rateLimitKey, TimeSpan.FromMinutes(15));

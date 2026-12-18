@@ -1,3 +1,4 @@
+import bcrypt from 'bcrypt';
 import speakeasy from 'speakeasy';
 import jwt from 'jsonwebtoken';
 import { createHash, createHmac } from 'crypto';
@@ -309,24 +310,26 @@ describe('AuthSystem', () => {
     });
 
     // AUTH-19
-    // 2026-12-18, Claude Code session df5d15ac: a password of 64 characters or fewer that is over 72 bytes in UTF-8 is
-    // refused, never crashed. 37 x "\u00e9" (37 characters, 74 bytes) is too_long at signup and stores nothing; with
-    // 36 x "\u00e9" (72 bytes, the most bcrypt reads) as the real password, logging in with 37 x "\u00e9" is
-    // invalid_credentials, and the real one still signs in. The bcrypt package reads only 72 bytes, so before the fix
-    // signup took the longer password and it signed in.
-    it('password over 72 bytes → too_long at signup, invalid_credentials at login', async () => {
+    // 2026-12-18, Claude Code session df5d15ac; changed the same day, Claude Code session f85a20fc (review of PR 25):
+    // signup refuses a password of 64 characters or fewer that is over 72 bytes in UTF-8; login checks only its first
+    // 72 bytes, as bcrypt always did, so an account stored under bcrypt's old silent cut still signs in. 37 x "\u00e9"
+    // (37 characters, 74 bytes) is too_long at signup and stores nothing. A verified account whose stored hash is
+    // bcrypt of its first 72 bytes (an account made before the rule) signs in with all 74 bytes; an account with
+    // another password answers invalid_credentials. Nothing throws. Login used to refuse such passwords, locking old
+    // accounts out.
+    it('password over 72 bytes → too_long at signup, first 72 bytes checked at login', async () => {
       const tooLong = '\u00e9'.repeat(37); // 37 characters, 74 bytes
-      const atLimit = '\u00e9'.repeat(36); // 36 characters, 72 bytes
       expect(await auth.signup('long@example.com', tooLong, 'Long Password', '10.0.0.19'))
         .toEqual(refused('password_rejected', 400, { reason: 'too_long' }));
       expect(db.users).toHaveLength(0);
-      expect(await auth.signup('long@example.com', atLimit, 'Long Password', '10.0.0.19'))
-        .toMatchObject({ status: 'pending_verification' });
-      expect(await auth.verify_email('long@example.com', mail[0].code)).toMatchObject({ status: 'verified' });
-      expect(await auth.login('long@example.com', tooLong, 'device123', '1.2.3.4'))
-        .toMatchObject({ error: 'invalid_credentials' });
-      expect(await auth.login('long@example.com', atLimit, 'device123', '1.2.3.4'))
+      const legacy = await verifiedUser('legacy@example.com');
+      await verifiedUser('other@example.com');
+      // An account made before the rule: the old code stored bcrypt of the password's first 72 bytes.
+      legacy.password_hash = await bcrypt.hash(Buffer.from(tooLong, 'utf8').subarray(0, 72), 4);
+      expect(await auth.login('legacy@example.com', tooLong, 'device123', '1.2.3.4'))
         .toMatchObject({ status: 'authenticated' });
+      expect(await auth.login('other@example.com', tooLong, 'device123', '1.2.3.4'))
+        .toMatchObject({ error: 'invalid_credentials' });
     });
 
     // AUTH-04

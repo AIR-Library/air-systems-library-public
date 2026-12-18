@@ -221,12 +221,15 @@ async function hashPassword(pw) {
 }
 
 /**
- * verifyPassword(pw, hash) -> true when the password matches the stored bcrypt hash. A password over PASSWORD_MAX_BYTES
- * is false without calling bcrypt: signup never stores one, and bcryptjs would compare only its first 72 bytes.
- * Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19). Touches nothing.
+ * verifyPassword(pw, hash) -> true when the password matches the stored bcrypt hash. Only the password's first
+ * PASSWORD_MAX_BYTES (72) bytes in UTF-8 count, which is all bcrypt ever read: the full password is passed because
+ * bcryptjs takes only a string and itself reads just its first 72 bytes. Signup refuses longer passwords, but an
+ * account made before that rule can hold one, stored under bcryptjs's silent cut; refusing it here would lock that
+ * account out, and the library has no way to redeem a reset. Changed 2026-12-18, Claude Code session df5d15ac
+ * (AUTH-19); changed the same day, Claude Code session f85a20fc: it refused such passwords, which locked old accounts
+ * out (review of PR 25). Touches nothing.
  */
 async function verifyPassword(pw, hash) {
-  if (Buffer.byteLength(pw, 'utf8') > PASSWORD_MAX_BYTES) return false;
   return bcrypt.compare(pw, hash);
 }
 

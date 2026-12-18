@@ -687,8 +687,8 @@ func (a *AuthSystem) ResendVerification(ctx context.Context, email string) jsonR
 // challenge row stores the HMAC-SHA256 of a random challenge id, and the code is checked later against the
 // user's TOTP secret, not stored. Touches: SQLite.
 // [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] spec d270fa3: keyed HMAC for stored secrets: secrets are now stored and compared as HMAC-SHA256 under AUTH_SECRET_KEY (was a plain SHA-256).
-// [2026-12-18, Claude Code session df5d15ac] AUTH-19: a password over 72 bytes is invalid_credentials, counted
-// like any wrong password, without calling bcrypt.
+// [2026-12-18, Claude Code session f85a20fc] AUTH-19: only the password's first 72 bytes are checked, as bcrypt
+// always did, so an account stored under bcrypt's old silent cut still signs in.
 func (a *AuthSystem) Login(ctx context.Context, email, password, deviceID, ip string) jsonResponse {
 	decision := []string{}
 	rateKey := ip + "\x00" + strings.ToLower(email)
@@ -709,10 +709,17 @@ func (a *AuthSystem) Login(ctx context.Context, email, password, deviceID, ip st
 		return jsonError("invalid_credentials", "Invalid email or password")
 	}
 	decision = append(decision, "user_exists")
-	// AUTH-19 (2026-12-18, Claude Code session df5d15ac): a password over passwordMaxBytes is a wrong password,
-	// refused before bcrypt, which would compare only its first 72 bytes. Signup never stores one.
-	if len(password) > passwordMaxBytes ||
-		bcrypt.CompareHashAndPassword([]byte(pwHash.String), []byte(password)) != nil {
+	// AUTH-19: only the password's first passwordMaxBytes (72) bytes are compared, which is all bcrypt ever read.
+	// Signup refuses longer passwords, but an account made before that rule can hold one, stored under bcrypt's
+	// silent cut; refusing it here would lock that account out, and the library has no way to redeem a reset.
+	// CompareHashAndPassword reads 72 bytes today; cutting here keeps that true if it ever refuses longer input,
+	// as GenerateFromPassword already does. 2026-12-18, Claude Code session df5d15ac; changed the same day,
+	// Claude Code session f85a20fc: it refused such passwords, which locked old accounts out (review of PR 25).
+	pw := []byte(password)
+	if len(pw) > passwordMaxBytes {
+		pw = pw[:passwordMaxBytes]
+	}
+	if bcrypt.CompareHashAndPassword([]byte(pwHash.String), pw) != nil {
 		a.loginFail.hit(rateKey, maxLoginFails15m, 15*time.Minute, a.now())
 		whyChain("login", decision)
 		return jsonError("invalid_credentials", "Invalid email or password")

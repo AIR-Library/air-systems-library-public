@@ -309,13 +309,15 @@ class AuthSystem {
   }
 
   /**
-   * True when the password matches the stored bcrypt hash. A password over PASSWORD_MAX_BYTES is false without calling
-   * bcrypt: signup never stores one, and the bcrypt package would compare only its first 72 bytes.
-   * Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19). Touches nothing.
+   * True when the password matches the stored bcrypt hash. Only the password's first PASSWORD_MAX_BYTES (72) bytes in
+   * UTF-8 are compared (the bcrypt package takes a Buffer), which is all bcrypt ever read. Signup refuses longer
+   * passwords, but an account made before that rule can hold one, stored under the package's silent cut; refusing it
+   * here would lock that account out, and the library has no way to redeem a reset. Changed 2026-12-18, Claude Code
+   * session df5d15ac (AUTH-19); changed the same day, Claude Code session f85a20fc: it refused such passwords, which
+   * locked old accounts out (review of PR 25). Touches nothing.
    */
   private async comparePassword(password: string, hash: string): Promise<boolean> {
-    if (Buffer.byteLength(password, 'utf8') > AuthSystem.PASSWORD_MAX_BYTES) return false;
-    return bcrypt.compare(password, hash);
+    return bcrypt.compare(Buffer.from(password, 'utf8').subarray(0, AuthSystem.PASSWORD_MAX_BYTES), hash);
   }
 
   private generateToken(userId: number, tier: string): string {
