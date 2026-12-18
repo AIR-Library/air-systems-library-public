@@ -102,6 +102,26 @@ describe('Auth System Tests', () => {
     expect((await signup('weak4@example.com', 'weak4@example.com-padding', 'Carol', ip)).reason).toBe('blocklisted');
   });
 
+  // AUTH-19
+  // 2026-12-18, Claude Code session df5d15ac: a password of 64 characters or fewer that is over 72 bytes in UTF-8 is
+  // refused, never crashed. 37 x "\u00e9" (37 characters, 74 bytes) is too_long at signup and stores nothing; with
+  // 36 x "\u00e9" (72 bytes, the most bcrypt reads) as the real password, logging in with 37 x "\u00e9" is
+  // invalid_credentials, and the real one still signs in. bcryptjs reads only 72 bytes, so before the fix signup took
+  // the longer password and it signed in.
+  test('password over 72 bytes is refused at signup and login', async () => {
+    const email = 'long@example.com';
+    const longIp = '203.0.113.19';
+    const tooLong = '\u00e9'.repeat(37); // 37 characters, 74 bytes
+    const atLimit = '\u00e9'.repeat(36); // 36 characters, 72 bytes
+    const refused = await signup(email, tooLong, 'Long Password', longIp);
+    expect([refused.status, refused.error, refused.reason]).toEqual([400, 'password_rejected', 'too_long']);
+    expect((await signup(email, atLimit, 'Long Password', longIp)).status).toBe('pending_verification');
+    await verify_email(email, emailedCode(email));
+    const wrong = await login(email, tooLong, device, longIp);
+    expect([wrong.status, wrong.error]).toEqual([401, 'invalid_credentials']);
+    expect((await login(email, atLimit, device, longIp)).status).toBe('authenticated');
+  });
+
   // AUTH-04
   test('signup IP rate limit', async () => {
     for (let i = 0; i < 5; i++) {

@@ -51,6 +51,10 @@ const ACCESS_TOKEN_EXPIRES = '15m';
 const REFRESH_TOKEN_EXPIRES_DAYS = 30;
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000; // OAuth state expires in 10 minutes (auth spec, Phase B.2)
 const SERVICE_NAME = 'auth_system';
+// The most bcrypt reads of a password, in UTF-8 bytes. bcryptjs ignores the rest, so a longer password that starts like
+// the real one would sign in; and the 64-character rule counts characters, so 37 two-byte letters (74 bytes) passed it.
+// AUTH-19, 2026-12-18, Claude Code session df5d15ac.
+const PASSWORD_MAX_BYTES = 72;
 
 const BLOCKLIST = [
   '123456', 'password', '12345678', 'qwerty', 'abc123', 'football',
@@ -216,7 +220,13 @@ async function hashPassword(pw) {
   return bcrypt.hash(pw, salt);
 }
 
+/**
+ * verifyPassword(pw, hash) -> true when the password matches the stored bcrypt hash. A password over PASSWORD_MAX_BYTES
+ * is false without calling bcrypt: signup never stores one, and bcryptjs would compare only its first 72 bytes.
+ * Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19). Touches nothing.
+ */
 async function verifyPassword(pw, hash) {
+  if (Buffer.byteLength(pw, 'utf8') > PASSWORD_MAX_BYTES) return false;
   return bcrypt.compare(pw, hash);
 }
 
@@ -313,10 +323,13 @@ function clearLoginFail(ip, userId) {
  * too_short (auth_system.md PASSWORD RULES, AUTH-03 amended 2026-11-10). An empty email or name never
  * matches (an empty string is contained in every password).
  * 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches nothing.
+ * Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19): too_long also covers a password of 64 characters or fewer
+ * that is over PASSWORD_MAX_BYTES (72) bytes in UTF-8, the most bcrypt reads.
  */
 function checkPasswordStrength(password, email, name) {
   if (password.length < 15) return 'too_short';
   if (password.length > 64) return 'too_long';
+  if (Buffer.byteLength(password, 'utf8') > PASSWORD_MAX_BYTES) return 'too_long';
   const lower = password.toLowerCase();
   const own = [email, name, SERVICE_NAME].filter(v => typeof v === 'string' && v.length > 0).map(v => v.toLowerCase());
   if (BLOCKLIST.includes(lower) || own.some(v => lower.includes(v))) return 'blocklisted';
