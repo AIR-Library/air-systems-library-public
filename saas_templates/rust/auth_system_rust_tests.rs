@@ -146,6 +146,31 @@ fn test_signup_password_rejection_order() {
     assert!(auth_system.signup(SignupRequest { email: "a@example.com".into(), password: PASSWORD.into(), name: "Test User".into() }).is_ok());
 }
 
+/// What: AUTH-19: a password of 64 characters or fewer that is over 72 bytes in UTF-8 is refused, never
+/// crashed: 37 x "\u{e9}" (37 characters, 74 bytes) is 400 password_rejected / too_long at signup and stores
+/// nothing; with 36 x "\u{e9}" (72 bytes, the most bcrypt reads) as the real password, logging in with
+/// 37 x "\u{e9}" is 401 invalid_credentials, and the real one still signs in. Before the fix the bcrypt crate
+/// read only the first 72 bytes, so signup took the longer password and it signed in. In: none. Out: panics
+/// on a wrong answer. Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac. Touches: in-memory SQLite.
+// AUTH-19
+#[test]
+fn test_password_over_72_bytes_is_refused_at_signup_and_login() {
+    let (mut auth_system, mailer, _, _) = setup();
+    let too_long = "\u{e9}".repeat(37); // 37 characters, 74 bytes
+    let at_limit = "\u{e9}".repeat(36); // 36 characters, 72 bytes
+    let signup = |sys: &mut AuthSystem, pw: &str| {
+        sys.signup(SignupRequest { email: "long@example.com".into(), password: pw.into(), name: "Long Password".into() })
+    };
+    let (body, status) = signup(&mut auth_system, &too_long).unwrap_err().to_response();
+    assert_eq!((status, body["error"].as_str(), body["reason"].as_str()), (400, Some("password_rejected"), Some("too_long")));
+    signup(&mut auth_system, &at_limit).unwrap(); // the refused signup stored no user, so the email is free
+    let code = last_code(&mailer, "long@example.com");
+    auth_system.verify_email(VerifyEmailRequest { email: "long@example.com".into(), code_or_token: code }).unwrap();
+    let (body, status) = auth_system.login(login_req("long@example.com", &too_long)).unwrap_err().to_response();
+    assert_eq!((status, body["error"].as_str()), (401, Some("invalid_credentials")));
+    assert_eq!(auth_system.login(login_req("long@example.com", &at_limit)).unwrap().data.status(), "authenticated");
+}
+
 /// What: AUTH-04: the sixth signup from one IP within 24 hours is refused with 429
 /// too_many_signups_from_ip; another IP is not affected. In: none. Out: panics on a wrong answer.
 /// Why: the spec's required test AUTH-04 had no Rust test. 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP.
