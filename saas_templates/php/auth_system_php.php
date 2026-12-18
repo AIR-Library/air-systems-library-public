@@ -185,6 +185,12 @@ class AuthSystem {
     ];
     private const SERVICE_NAME = 'authsystem';
     /**
+     * The most bcrypt reads of a password, in bytes (UTF-8). password_hash() ignores the rest, so a longer password
+     * that starts like the real one would sign in; and the 64-character rule counts characters, so 37 two-byte
+     * letters (74 bytes) passed it. AUTH-19, 2026-12-18, Claude Code session df5d15ac.
+     */
+    public const PASSWORD_MAX_BYTES = 72;
+    /**
      * 2026-10-08 fix: was a hard-coded 'supersecretkey', which lets anyone forge access tokens. The
      * secret now comes from the AUTH_JWT_SECRET environment variable (at least 32 bytes) and the module
      * refuses to sign or verify without it.
@@ -266,7 +272,15 @@ class AuthSystem {
         $stmt->execute([self::now(), $actor, $action, $resourceType, $resourceId, $old, $new]);
     }
     private static function hashPassword(string $pwd): string { return password_hash($pwd, PASSWORD_BCRYPT); }
-    private static function verifyPassword(string $pwd, string $hash): bool { return password_verify($pwd, $hash); }
+    /**
+     * True when the password matches the stored bcrypt hash. A password over PASSWORD_MAX_BYTES is false without
+     * calling bcrypt: signup never stores one, and password_verify() would compare only its first 72 bytes.
+     * Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19). Touches: nothing.
+     */
+    private static function verifyPassword(string $pwd, string $hash): bool {
+        if (strlen($pwd) > self::PASSWORD_MAX_BYTES) return false;
+        return password_verify($pwd, $hash);
+    }
     private static function base32Decode(string $b32): string {
         $b32 = strtoupper($b32);
         $alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -324,11 +338,14 @@ class AuthSystem {
      * the email, the name or the service name, case-insensitive) and the first failure wins, so "password123"
      * is too_short. No composition rules. Why: AUTH-03 as amended; the name check matched any password that
      * merely contained the name, and an empty name rejected every password. 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches: nothing.
+     * Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19): too_long also covers a password of 64 characters or
+     * fewer that is over PASSWORD_MAX_BYTES (72) bytes (strlen counts bytes), the most bcrypt reads.
      */
     public static function passwordRejection(string $password, string $email, string $name): ?string {
         $len = mb_strlen($password, 'UTF-8');
         if ($len < 15) return 'too_short';
         if ($len > 64) return 'too_long';
+        if (strlen($password) > self::PASSWORD_MAX_BYTES) return 'too_long';
         $lower = mb_strtolower($password, 'UTF-8');
         if (in_array($lower, self::$commonPasswords, true)) return 'blocklisted';
         foreach ([$email, $name, self::SERVICE_NAME] as $personal) {

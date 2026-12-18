@@ -71,6 +71,7 @@ class TestRunner {
         $this->testTokenRefreshHappyPath();
         $this->testTokenRefreshBannedUser();
         $this->testPasswordChecksRunInOrder();
+        $this->testPasswordOver72BytesRefused();
         $this->testOauthUnverifiedEmailRejected();
         $this->testRefreshTokensAndCodesStoredOnlyAsHashes();
         $this->testEveryFlowThatCreatesASessionReturnsARefreshToken();
@@ -178,6 +179,30 @@ class TestRunner {
         $this->assertEqual(AuthSystem::passwordRejection('correcthorsebatterystaple', 'a@b.c', 'Jane'), null, 'all-lowercase long password accepted (no composition rules)');
         $this->assertEqual(AuthSystem::passwordRejection('jane likes long passphrases', 'a@b.c', 'Jane'), null, 'containing the name is not equal to it');
         $this->assertEqual(AuthSystem::passwordRejection('a perfectly fine passphrase', 'a@b.c', ''), null, 'an empty name does not reject everything');
+    }
+    /**
+     * A password of 64 characters or fewer that is over 72 bytes in UTF-8 is refused, never crashed: 37 x "\u{e9}"
+     * (37 characters, 74 bytes) is 400 password_rejected too_long at signup and stores nothing. With 36 x "\u{e9}"
+     * (72 bytes, the most bcrypt reads) as the real password, logging in with 37 x "\u{e9}" is 401
+     * invalid_credentials, and the real one still signs in. password_hash() reads only 72 bytes, so before the fix
+     * signup took the longer password and it signed in. Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac.
+     * Touches: the in-memory database.
+     */
+    // AUTH-19
+    private function testPasswordOver72BytesRefused(): void {
+        $this->resetDB();
+        $tooLong = str_repeat("\u{e9}", 37);   // 37 characters, 74 bytes
+        $atLimit = str_repeat("\u{e9}", 36);   // 36 characters, 72 bytes
+        $res = AuthSystem::signup('long@example.com', $tooLong, 'Long Password');
+        $this->assertEqual([$res['status_code'], $res['body']['error'] ?? null, $res['body']['reason'] ?? null], [400, 'password_rejected', 'too_long'], '37 x e-acute at signup');
+        $res = AuthSystem::signup('long@example.com', $atLimit, 'Long Password');
+        $this->assertEqual($res['body']['status'] ?? null, 'pending_verification', 'the refused signup stored no user');
+        $db = Database::get();
+        $db->prepare('UPDATE users SET email_verified_at=? WHERE email=?')->execute([AuthSystem::now(), 'long@example.com']);
+        $res = AuthSystem::login('long@example.com', $tooLong, 'device1', '127.0.0.1');
+        $this->assertEqual([$res['status_code'], $res['body']['error'] ?? null], [401, 'invalid_credentials'], '37 x e-acute at login');
+        $res = AuthSystem::login('long@example.com', $atLimit, 'device1', '127.0.0.1');
+        $this->assertEqual($res['body']['status'] ?? null, 'authenticated', '36 x e-acute (72 bytes) at login');
     }
     // AUTH-04
     private function testSignupIPRateLimit(): void {
