@@ -228,6 +228,10 @@ namespace AuthSystem
         public const int ResendCodeMinutes = 10;
         /// <summary>Access-token lifetime in seconds (15 minutes).</summary>
         public const int AccessTokenSeconds = 900;
+        /// <summary>The most bcrypt reads of a password, in UTF-8 bytes. BCrypt.Net ignores the rest, so a longer
+        /// password that starts like the real one would sign in; and the 64-character rule counts characters, so 37
+        /// two-byte letters (74 bytes) passed it. AUTH-19, 2026-12-18, Claude Code session df5d15ac.</summary>
+        public const int PasswordMaxBytes = 72;
         /// <summary>Bucket used when a caller does not pass the client IP to <see cref="SignupAsync"/>: all such signups share one limit (fail closed).</summary>
         public const string UnknownIp = "unknown";
 
@@ -536,7 +540,10 @@ namespace AuthSystem
             }
 
             var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == normalizedEmail);
+            // AUTH-19 (2026-12-18, Claude Code session df5d15ac): a password over PasswordMaxBytes is a wrong password,
+            // refused before bcrypt, which would compare only its first 72 bytes. Signup never stores one.
             if (user == null || user.Status != "verified" || string.IsNullOrEmpty(user.PasswordHash) ||
+                Encoding.UTF8.GetByteCount(password ?? string.Empty) > PasswordMaxBytes ||
                 !BCrypt.Net.BCrypt.Verify(password ?? string.Empty, user.PasswordHash))
             {
                 IncrementCounter(rateLimitKey, TimeSpan.FromMinutes(15));
@@ -940,12 +947,15 @@ namespace AuthSystem
         /// Checks run too_short, too_long, blocklisted and the first failure wins (AUTH-03, spec amended 2026-11-10).
         /// Changed 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP: length counts Unicode characters (runes), not UTF-16
         /// code units, so eight emoji are 8 characters (too_short), not 16.
+        /// Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19): too_long also covers a password of 64 characters
+        /// or fewer that is over <see cref="PasswordMaxBytes"/> (72) bytes in UTF-8, the most bcrypt reads.
         /// </summary>
         private (bool Success, string Reason) ValidatePassword(string password, string email, string name)
         {
             var length = password.EnumerateRunes().Count();
             if (length < 15) return (false, "too_short");
             if (length > 64) return (false, "too_long");
+            if (Encoding.UTF8.GetByteCount(password) > PasswordMaxBytes) return (false, "too_long");
             if (_commonPasswords.Contains(password)) return (false, "blocklisted");
             if (password.Equals(email, StringComparison.OrdinalIgnoreCase)) return (false, "blocklisted");
             if (!string.IsNullOrEmpty(name) && password.Equals(name, StringComparison.OrdinalIgnoreCase)) return (false, "blocklisted");

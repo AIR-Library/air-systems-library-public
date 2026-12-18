@@ -116,6 +116,38 @@ namespace AuthSystemTests
             Assert.False(await db.Users.AnyAsync(), "a rejected password creates no user");
         }
 
+        // AUTH-19
+        /// <summary>
+        /// A password of 64 characters or fewer that is over 72 bytes in UTF-8 is refused, never crashed: 37 x "\u00e9"
+        /// (37 characters, 74 bytes) is password_rejected too_long at signup and stores nothing. With 36 x "\u00e9" (72
+        /// bytes, the most bcrypt reads) as the real password, logging in with 37 x "\u00e9" is invalid_credentials, and
+        /// the real one still signs in. Before the fix BCrypt.Net read only the first 72 bytes, so signup took the longer
+        /// password and it signed in. In: none. Out: assertions. Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac.
+        /// Touches: the in-memory database and cache.
+        /// </summary>
+        [Fact]
+        public async Task Password_Over72Bytes_RefusedAtSignupAndLogin()
+        {
+            var tooLong = new string('\u00e9', 37);   // 37 characters, 74 bytes
+            var atLimit = new string('\u00e9', 36);   // 36 characters, 72 bytes
+            var refused = await CreateService().SignupAsync("long@example.com", tooLong, "Long Password", "203.0.113.119");
+            Assert.Equal("password_rejected", ((dynamic)refused).error);
+            Assert.Equal("too_long", ((dynamic)refused).reason);
+            using (var db = CreateDb())
+                Assert.False(await db.Users.AnyAsync(), "a refused password creates no user");
+            var accepted = await CreateService().SignupAsync("long@example.com", atLimit, "Long Password", "203.0.113.119");
+            Assert.Equal("pending_verification", ((dynamic)accepted).status);
+            using (var db = CreateDb())
+            {
+                (await db.Users.SingleAsync(u => u.Email == "long@example.com")).Status = "verified";
+                await db.SaveChangesAsync();
+            }
+            var wrong = await CreateService().LoginAsync("long@example.com", tooLong, "device1", "127.0.0.1");
+            Assert.Equal("invalid_credentials", ((dynamic)wrong).error);
+            var right = await CreateService().LoginAsync("long@example.com", atLimit, "device1", "127.0.0.1");
+            Assert.Equal("authenticated", ((dynamic)right).status);
+        }
+
         // AUTH-04
         [Fact]
         public async Task Signup_IPRateLimit_Exceeded_ReturnsError()
