@@ -64,6 +64,11 @@ const (
 	resendCodeTTL     = 10 * time.Minute
 	passwordMinLength  = 15
 	passwordMaxLength  = 64
+	// passwordMaxBytes is the most bcrypt reads of a password (AUTH-19, 2026-12-18, Claude Code session
+	// df5d15ac). passwordMaxLength counts characters, so 37 two-byte letters (74 bytes) passed it; then
+	// GenerateFromPassword refused them (signup answered internal_error) and CompareHashAndPassword read only
+	// the first 72 bytes (a longer password that starts like the real one signed in).
+	passwordMaxBytes = 72
 )
 
 var (
@@ -243,12 +248,17 @@ func isBlocklisted(pw, email, name string) bool {
 // Changed 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP (AUTH-03): the reason is the answer (no
 // password_too_weak error); byte length made "ééééééééé" count double; and the blocklist used
 // "contains", so an empty name rejected every password.
+// Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19): too_long also covers a password of 64
+// characters or fewer that is over passwordMaxBytes (72) bytes, the most bcrypt reads.
 func validatePassword(pw, email, name string) string {
 	n := utf8.RuneCountInString(pw)
 	if n < passwordMinLength {
 		return "too_short"
 	}
 	if n > passwordMaxLength {
+		return "too_long"
+	}
+	if len(pw) > passwordMaxBytes {
 		return "too_long"
 	}
 	if isBlocklisted(pw, email, name) {
@@ -455,6 +465,8 @@ func (a *AuthSystem) createSession(ctx context.Context, userID int64, tier, ip, 
 // AUTH-16): the code is stored only as its HMAC-SHA256 (code_hash); the email carries the code itself.
 // Touches: SQLite, the email sender.
 // [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] spec d270fa3: keyed HMAC for stored secrets: secrets are now stored and compared as HMAC-SHA256 under AUTH_SECRET_KEY (was a plain SHA-256).
+// [2026-12-18, Claude Code session df5d15ac] AUTH-19: a password over 72 bytes is password_rejected too_long
+// before bcrypt runs; it used to reach GenerateFromPassword, which refused it, and answer internal_error.
 func (a *AuthSystem) Signup(ctx context.Context, email, password, name, ip string) jsonResponse {
 	decision := []string{}
 	if !a.signups.hit(ip, maxSignupPerIP24h, 24*time.Hour, a.now()) {
@@ -675,6 +687,8 @@ func (a *AuthSystem) ResendVerification(ctx context.Context, email string) jsonR
 // challenge row stores the HMAC-SHA256 of a random challenge id, and the code is checked later against the
 // user's TOTP secret, not stored. Touches: SQLite.
 // [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] spec d270fa3: keyed HMAC for stored secrets: secrets are now stored and compared as HMAC-SHA256 under AUTH_SECRET_KEY (was a plain SHA-256).
+// [2026-12-18, Claude Code session f85a20fc] AUTH-19: only the password's first 72 bytes are checked, as bcrypt
+// always did, so an account stored under bcrypt's old silent cut still signs in.
 func (a *AuthSystem) Login(ctx context.Context, email, password, deviceID, ip string) jsonResponse {
 	decision := []string{}
 	rateKey := ip + "\x00" + strings.ToLower(email)
@@ -695,7 +709,17 @@ func (a *AuthSystem) Login(ctx context.Context, email, password, deviceID, ip st
 		return jsonError("invalid_credentials", "Invalid email or password")
 	}
 	decision = append(decision, "user_exists")
-	if err := bcrypt.CompareHashAndPassword([]byte(pwHash.String), []byte(password)); err != nil {
+	// AUTH-19: only the password's first passwordMaxBytes (72) bytes are compared, which is all bcrypt ever read.
+	// Signup refuses longer passwords, but an account made before that rule can hold one, stored under bcrypt's
+	// silent cut; refusing it here would lock that account out, and the library has no way to redeem a reset.
+	// CompareHashAndPassword reads 72 bytes today; cutting here keeps that true if it ever refuses longer input,
+	// as GenerateFromPassword already does. 2026-12-18, Claude Code session df5d15ac; changed the same day,
+	// Claude Code session f85a20fc: it refused such passwords, which locked old accounts out (review of PR 25).
+	pw := []byte(password)
+	if len(pw) > passwordMaxBytes {
+		pw = pw[:passwordMaxBytes]
+	}
+	if bcrypt.CompareHashAndPassword([]byte(pwHash.String), pw) != nil {
 		a.loginFail.hit(rateKey, maxLoginFails15m, 15*time.Minute, a.now())
 		whyChain("login", decision)
 		return jsonError("invalid_credentials", "Invalid email or password")

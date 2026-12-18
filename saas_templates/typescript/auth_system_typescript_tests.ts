@@ -1,3 +1,4 @@
+import bcrypt from 'bcrypt';
 import speakeasy from 'speakeasy';
 import jwt from 'jsonwebtoken';
 import { createHash, createHmac } from 'crypto';
@@ -306,6 +307,29 @@ describe('AuthSystem', () => {
       expect(await auth.signup('Long.Name@Example.com', 'long.name@example.com', 'E', '10.0.0.5')).toEqual(rejected('blocklisted'));
       expect(await auth.signup('f@example.com', 'Correct Horse Battery', 'correct horse battery', '10.0.0.6')).toEqual(rejected('blocklisted'));
       expect(db.users).toHaveLength(0);
+    });
+
+    // AUTH-19
+    // 2026-12-18, Claude Code session df5d15ac; changed the same day, Claude Code session f85a20fc (review of PR 25):
+    // signup refuses a password of 64 characters or fewer that is over 72 bytes in UTF-8; login checks only its first
+    // 72 bytes, as bcrypt always did, so an account stored under bcrypt's old silent cut still signs in. 37 x "\u00e9"
+    // (37 characters, 74 bytes) is too_long at signup and stores nothing. A verified account whose stored hash is
+    // bcrypt of its first 72 bytes (an account made before the rule) signs in with all 74 bytes; an account with
+    // another password answers invalid_credentials. Nothing throws. Login used to refuse such passwords, locking old
+    // accounts out.
+    it('password over 72 bytes → too_long at signup, first 72 bytes checked at login', async () => {
+      const tooLong = '\u00e9'.repeat(37); // 37 characters, 74 bytes
+      expect(await auth.signup('long@example.com', tooLong, 'Long Password', '10.0.0.19'))
+        .toEqual(refused('password_rejected', 400, { reason: 'too_long' }));
+      expect(db.users).toHaveLength(0);
+      const legacy = await verifiedUser('legacy@example.com');
+      await verifiedUser('other@example.com');
+      // An account made before the rule: the old code stored bcrypt of the password's first 72 bytes.
+      legacy.password_hash = await bcrypt.hash(Buffer.from(tooLong, 'utf8').subarray(0, 72), 4);
+      expect(await auth.login('legacy@example.com', tooLong, 'device123', '1.2.3.4'))
+        .toMatchObject({ status: 'authenticated' });
+      expect(await auth.login('other@example.com', tooLong, 'device123', '1.2.3.4'))
+        .toMatchObject({ error: 'invalid_credentials' });
     });
 
     // AUTH-04

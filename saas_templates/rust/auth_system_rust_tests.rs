@@ -146,6 +146,34 @@ fn test_signup_password_rejection_order() {
     assert!(auth_system.signup(SignupRequest { email: "a@example.com".into(), password: PASSWORD.into(), name: "Test User".into() }).is_ok());
 }
 
+/// What: AUTH-19: signup refuses a password of 64 characters or fewer that is over 72 bytes in UTF-8; login
+/// checks only its first 72 bytes, as bcrypt always did, so an account stored under bcrypt's old silent cut
+/// still signs in. 37 x "\u{e9}" (37 characters, 74 bytes) is 400 password_rejected / too_long at signup and
+/// stores nothing. A verified account whose stored hash is bcrypt of its first 72 bytes (an account made before
+/// the rule) signs in with all 74 bytes; an account with another password answers 401 invalid_credentials.
+/// Nothing panics. In: none. Out: panics on a wrong answer. Why: AUTH-19. 2026-12-18, Claude Code session
+/// df5d15ac; changed the same day, Claude Code session f85a20fc: login refused such passwords, which locked old
+/// accounts out (review of PR 25). Touches: in-memory SQLite.
+// AUTH-19
+#[test]
+fn test_password_over_72_bytes_refused_at_signup_and_cut_to_72_bytes_at_login() {
+    let (mut auth_system, mailer, _, _) = setup();
+    let too_long = "\u{e9}".repeat(37); // 37 characters, 74 bytes
+    let refused = auth_system.signup(SignupRequest { email: "long@example.com".into(), password: too_long.clone(), name: "Long Password".into() });
+    let (body, status) = refused.unwrap_err().to_response();
+    assert_eq!((status, body["error"].as_str(), body["reason"].as_str()), (400, Some("password_rejected"), Some("too_long")));
+    let stored: i64 = auth_system.conn.query_row("SELECT COUNT(*) FROM users WHERE email = 'long@example.com'", [], |r| r.get(0)).unwrap();
+    assert_eq!(stored, 0, "the refused signup stored no user");
+    verified_user(&mut auth_system, &mailer, "legacy@example.com");
+    verified_user(&mut auth_system, &mailer, "other@example.com");
+    // An account made before the rule: the old code stored bcrypt of the password's first 72 bytes.
+    let legacy = hash(&too_long.as_bytes()[..72], 4).unwrap();
+    auth_system.conn.execute("UPDATE users SET password_hash = ?1 WHERE email = 'legacy@example.com'", params![legacy]).unwrap();
+    assert_eq!(auth_system.login(login_req("legacy@example.com", &too_long)).unwrap().data.status(), "authenticated");
+    let (body, status) = auth_system.login(login_req("other@example.com", &too_long)).unwrap_err().to_response();
+    assert_eq!((status, body["error"].as_str()), (401, Some("invalid_credentials")));
+}
+
 /// What: AUTH-04: the sixth signup from one IP within 24 hours is refused with 429
 /// too_many_signups_from_ip; another IP is not affected. In: none. Out: panics on a wrong answer.
 /// Why: the spec's required test AUTH-04 had no Rust test. 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP.

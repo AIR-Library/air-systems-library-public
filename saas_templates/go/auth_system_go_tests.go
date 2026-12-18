@@ -14,6 +14,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/pquerna/otp/totp"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // testSecretKey is the fixed 32+ byte HMAC key every test instance gets (spec d270fa3: tests pass a fixed
@@ -181,6 +182,60 @@ func TestSignupWeakPassword(t *testing.T) {
 	// 15 characters with an empty name is accepted (an empty name used to blocklist everything).
 	if resp := as.Signup(ctx, "carol@example.com", "correct horse b", "", "192.0.2.33"); resp["success"] != true {
 		t.Fatalf("a 15-character password should be accepted: %v", resp)
+	}
+}
+
+// AUTH-19
+// TestPasswordOver72BytesRefusedAtSignupCutAtLogin: signup refuses a password of 64 characters or fewer that is
+// over 72 bytes; login checks only its first 72 bytes, as bcrypt always did, so an account stored under bcrypt's
+// old silent cut still signs in. 37 x "\u00e9" (37 characters, 74 bytes) is password_rejected too_long at signup
+// and stores nothing. A verified account whose stored hash is bcrypt of its first 72 bytes (an account made before
+// the rule) signs in with all 74 bytes; an account with another password answers invalid_credentials. Nothing
+// panics. In: nothing. Out: test failures. Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac; changed the same
+// day, Claude Code session f85a20fc: login refused such passwords, which locked old accounts out (review of PR 25).
+// Touches: an in-memory SQLite database.
+func TestPasswordOver72BytesRefusedAtSignupCutAtLogin(t *testing.T) {
+	as, err := newTestAuth(t)
+	if err != nil {
+		t.Fatalf("NewAuthSystem failed: %v", err)
+	}
+	ctx := context.Background()
+	ip := "192.0.2.19"
+	tooLong := strings.Repeat("\u00e9", 37) // 37 characters, 74 bytes
+	resp := as.Signup(ctx, "long@example.com", tooLong, "Long Password", ip)
+	if resp["error"] != "password_rejected" || resp["reason"] != "too_long" {
+		t.Fatalf("37 x \u00e9 at signup: expected password_rejected/too_long, got %v", resp)
+	}
+	if _, err := as.getUserIDByEmail(ctx, "long@example.com"); err == nil {
+		t.Fatalf("a refused password must not create the user")
+	}
+	for _, email := range []string{"legacy@example.com", "other@example.com"} {
+		if resp := as.Signup(ctx, email, "StrongPassword!12345", "Long Password", ip); resp["success"] != true {
+			t.Fatalf("signup %s: %v", email, resp)
+		}
+		userID, err := as.getUserIDByEmail(ctx, email)
+		if err != nil {
+			t.Fatalf("getUserIDByEmail failed: %v", err)
+		}
+		code, err := as.getLatestVerificationCode(ctx, userID, "email")
+		if err != nil {
+			t.Fatalf("getLatestVerificationCode failed: %v", err)
+		}
+		_ = as.VerifyEmail(ctx, email, code)
+	}
+	// An account made before the rule: the old code stored bcrypt of the password's first 72 bytes.
+	legacy, err := bcrypt.GenerateFromPassword([]byte(tooLong)[:72], bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("GenerateFromPassword failed: %v", err)
+	}
+	if _, err := as.db.ExecContext(ctx, `UPDATE users SET password_hash = ? WHERE email = ?`, string(legacy), "legacy@example.com"); err != nil {
+		t.Fatalf("storing the legacy hash failed: %v", err)
+	}
+	if resp := as.Login(ctx, "legacy@example.com", tooLong, "dev1", ip); resp["status"] != "authenticated" {
+		t.Fatalf("37 x \u00e9 on the legacy account: expected authenticated, got %v", resp)
+	}
+	if resp := as.Login(ctx, "other@example.com", tooLong, "dev1", ip); resp["error"] != "invalid_credentials" {
+		t.Fatalf("37 x \u00e9 on another account: expected invalid_credentials, got %v", resp)
 	}
 }
 

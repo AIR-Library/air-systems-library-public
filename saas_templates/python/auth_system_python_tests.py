@@ -1,3 +1,4 @@
+import bcrypt
 import pytest
 import sqlite3
 import tempfile
@@ -116,6 +117,34 @@ def test_signup_weak_password_too_long(auth_system):
     result = auth_system.signup('test@example.com', 'a' * 65, 'Test User', '127.0.0.1')
     assert result['error'] == 'password_rejected'
     assert result['reason'] == 'too_long'
+
+# AUTH-19
+def test_password_over_72_bytes_refused_at_signup_and_cut_to_72_bytes_at_login(auth_system):
+    """Signup refuses a password of 64 characters or fewer that is over 72 bytes in UTF-8; login checks only its first
+    72 bytes, as bcrypt always did, so an account stored under bcrypt's old silent cut still signs in. 37 x "\u00e9" is
+    37 characters and 74 bytes: signup answers too_long and stores nothing. A verified account whose stored hash is
+    bcrypt of its first 72 bytes (an account made before the rule) signs in with all 74 bytes; an account with another
+    password answers invalid_credentials. Nothing raises (bcrypt 5 raises ValueError past 72 bytes).
+    In: the fixture. Out: assertions. Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac; changed the same day,
+    Claude Code session f85a20fc: login refused such passwords, which locked old accounts out (review of PR 25).
+    Touches: the fixture's in-memory SQLite database."""
+    too_long = '\u00e9' * 37    # 37 characters, 74 bytes
+    result = auth_system.signup('long@example.com', too_long, 'Long Password', '127.0.0.1')
+    assert result == {'error': 'password_rejected', 'reason': 'too_long'}
+    cursor = auth_system.db.cursor()
+    cursor.execute("SELECT COUNT(*) FROM users WHERE email = 'long@example.com'")
+    assert cursor.fetchone()[0] == 0     # the refused signup stored no user
+    for email in ('legacy@example.com', 'other@example.com'):
+        auth_system.signup(email, 'a' * 16, 'Test User', '127.0.0.1')
+        auth_system.verify_email(email, _sent_code(auth_system, email))
+    # An account made before the rule: the old code stored bcrypt of the password's first 72 bytes.
+    legacy_hash = bcrypt.hashpw(too_long.encode('utf-8')[:72], bcrypt.gensalt(rounds=4)).decode('utf-8')
+    cursor.execute("UPDATE users SET password_hash = ? WHERE email = 'legacy@example.com'", (legacy_hash,))
+    auth_system.db.commit()
+    result = auth_system.login('legacy@example.com', too_long, 'device123', '192.168.1.1')
+    assert result['status'] == 'authenticated'
+    result = auth_system.login('other@example.com', too_long, 'device123', '192.168.1.1')
+    assert result == {'error': 'invalid_credentials'}
 
 # AUTH-03
 # [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] Changed for the amended AUTH-03: checks run too_short, too_long,

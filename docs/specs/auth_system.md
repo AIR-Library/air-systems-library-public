@@ -29,6 +29,7 @@ name or in a comment on the line above it (for example `# AUTH-01`), so a missin
 | `AUTH-16` | login returns a refresh_token that token_refresh accepts; the sessions table holds only its HMAC-SHA256 under AUTH_SECRET_KEY, a verification code is stored only as its HMAC, and the service refuses to start without a 32-byte key |
 | `AUTH-17` | verify_email: a wrong code is 400 code_invalid; after 5 wrong codes the right code is also 400 code_invalid; after 4 wrong codes the right one verifies; a newly sent code works again |
 | `AUTH-18` | resend_verification: a code spent by 5 wrong tries is replaced, and the new code verifies; a 4th resend within the hour is 429 too_many_requests; an unknown and a verified email get the same 202 sent and no email |
+| `AUTH-19` | a password of 64 characters or fewer that is over 72 bytes in UTF-8 (37 x "é": 37 characters, 74 bytes): signup → 400 {error: "password_rejected", reason: "too_long"} and no user is stored; login checks only its first 72 bytes: a verified account whose stored hash is bcrypt of those 72 bytes (an account made before this rule) signs in with all 74, and an account with another password → 401 {error: "invalid_credentials"}; neither call throws |
 
 ## Contract
 
@@ -44,6 +45,11 @@ FLOWS TO BUILD (exact sequence — no deviations):
        - minimum length 15 characters ("SHALL require passwords that are used as a single-factor
          authentication mechanism to be a minimum of 15 characters")
        - allow a maximum of at least 64 characters; accept all printable ASCII, spaces and Unicode
+       - REFUSE a password longer than 72 bytes in UTF-8 as too_long, even with 64 characters or
+         fewer: bcrypt reads only the first 72 bytes, and its libraries either ignore the rest (so a
+         password that differs only after byte 72 signs in too) or raise an error (Python's bcrypt 5
+         does, and signup crashed). 64 ASCII characters always fit; 37 two-byte letters such as "é"
+         (74 bytes) do not. Amended 2026-12-18 (AUTH-19).
        - DO NOT require character types -- no "must contain upper/digit/special" rule of any kind
          ("SHALL NOT impose other composition rules")
        - REJECT any password on a blocklist of commonly used, expected or compromised values
@@ -86,6 +92,17 @@ FLOWS TO BUILD (exact sequence — no deviations):
      Return: {status: "authenticated", session_id, token, refresh_token, expires_in, user: {id, email, tier}}
      Every flow that creates a session (login, MFA verify, OAuth) returns its refresh_token, the value
      token_refresh() takes. Amended 2026-11-10 (Phase B.2).
+     Login checks only the first 72 bytes of the password in UTF-8, which is all bcrypt ever read, and
+     never refuses a longer one. Signup refuses such passwords, but an account made before that rule can
+     hold one: most bcrypt libraries cut it to 72 bytes silently when it was stored. Refusing it at login
+     would lock that account out, and the library has no way to complete a password reset. Where the
+     bcrypt library takes bytes, the implementation cuts them itself (Python's bcrypt 5 raises past 72
+     bytes, and others may start to); where it takes only a string and reads 72 bytes itself (jBCrypt,
+     BCrypt.Net, bcryptjs), it passes the full password. The cut is on bytes, as bcrypt's was, so it may
+     split a character. One side effect, accepted: an account whose password is exactly 72 bytes also
+     accepts a longer input that starts with it; that input holds the whole password, so it opens
+     nothing new. Amended 2026-12-18 (AUTH-19); the first version refused such passwords at login, which
+     locked old accounts out (review of PR 25).
 
   4. oauth_callback(provider, code, state)
      Gates: state_valid (matches session, not expired), email_verified_by_provider
@@ -170,4 +187,5 @@ TESTS REQUIRED:
   - **AUTH-16** login returns a refresh_token that token_refresh accepts; the sessions table holds only its HMAC-SHA256 under AUTH_SECRET_KEY, a verification code is stored only as its HMAC, and the service refuses to start without a 32-byte key
   - **AUTH-17** verify_email: a wrong code is 400 code_invalid; after 5 wrong codes the right code is also 400 code_invalid; after 4 wrong codes the right one verifies; a newly sent code works again
   - **AUTH-18** resend_verification: a code spent by 5 wrong tries is replaced, and the new code verifies; a 4th resend within the hour is 429 too_many_requests; an unknown and a verified email get the same 202 sent and no email
+  - **AUTH-19** a password of 64 characters or fewer that is over 72 bytes in UTF-8 (37 x "é"): signup → 400 {error: "password_rejected", reason: "too_long"}, no user stored; login checks only its first 72 bytes: a verified account whose stored hash is bcrypt of those 72 bytes (an account made before this rule) signs in with all 74, and an account with another password → 401 {error: "invalid_credentials"}; neither call throws
 ```

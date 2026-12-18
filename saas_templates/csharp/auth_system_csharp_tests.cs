@@ -116,6 +116,40 @@ namespace AuthSystemTests
             Assert.False(await db.Users.AnyAsync(), "a rejected password creates no user");
         }
 
+        // AUTH-19
+        /// <summary>
+        /// Signup refuses a password of 64 characters or fewer that is over 72 bytes in UTF-8; login checks only its
+        /// first 72 bytes, as bcrypt always did, so an account stored under bcrypt's old silent cut still signs in.
+        /// 37 x "\u00e9" (37 characters, 74 bytes) is password_rejected too_long at signup and stores nothing. A verified
+        /// account whose stored hash is bcrypt of its first 72 bytes (an account made before the rule) signs in with all
+        /// 74 bytes; an account with another password answers invalid_credentials. Nothing throws. In: none.
+        /// Out: assertions. Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac; changed the same day, Claude Code
+        /// session f85a20fc: login refused such passwords, which locked old accounts out (review of PR 25).
+        /// Touches: the in-memory database and cache.
+        /// </summary>
+        [Fact]
+        public async Task Password_Over72Bytes_RefusedAtSignup_CutTo72BytesAtLogin()
+        {
+            var tooLong = new string('\u00e9', 37);   // 37 characters, 74 bytes
+            var refused = await CreateService().SignupAsync("long@example.com", tooLong, "Long Password", "203.0.113.119");
+            Assert.Equal("password_rejected", ((dynamic)refused).error);
+            Assert.Equal("too_long", ((dynamic)refused).reason);
+            using (var db = CreateDb())
+                Assert.False(await db.Users.AnyAsync(), "a refused password creates no user");
+            using (var db = CreateDb())
+            {
+                // An account made before the rule: the old code stored bcrypt of the password's first 72 bytes, which
+                // are 36 x "\u00e9" (BCrypt.Net takes a string, and reads only its first 72 bytes anyway).
+                db.Users.Add(new User { Email = "legacy@example.com", PasswordHash = BCrypt.Net.BCrypt.HashPassword(new string('\u00e9', 36)), Status = "verified" });
+                db.Users.Add(new User { Email = "other@example.com", PasswordHash = BCrypt.Net.BCrypt.HashPassword("ThisIsAVeryLongPassword123!"), Status = "verified" });
+                await db.SaveChangesAsync();
+            }
+            var legacy = await CreateService().LoginAsync("legacy@example.com", tooLong, "device1", "127.0.0.1");
+            Assert.Equal("authenticated", ((dynamic)legacy).status);
+            var other = await CreateService().LoginAsync("other@example.com", tooLong, "device1", "127.0.0.1");
+            Assert.Equal("invalid_credentials", ((dynamic)other).error);
+        }
+
         // AUTH-04
         [Fact]
         public async Task Signup_IPRateLimit_Exceeded_ReturnsError()

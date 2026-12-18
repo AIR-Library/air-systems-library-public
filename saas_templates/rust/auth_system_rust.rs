@@ -37,6 +37,10 @@ pub const SERVICE_NAME: &str = "aoi";
 pub const MIN_PASSWORD_LEN: usize = 15;
 /// Maximum accepted password length (at least 64 is required; 128 is allowed here).
 pub const MAX_PASSWORD_LEN: usize = 128;
+/// The most bcrypt reads of a password, in UTF-8 bytes. The bcrypt crate ignores the rest, so a longer
+/// password that starts like the real one would sign in; MAX_PASSWORD_LEN counts characters, so 37 two-byte
+/// letters (74 bytes) and 73-128 ASCII characters passed it. AUTH-19, 2026-12-18, Claude Code session df5d15ac.
+pub const MAX_PASSWORD_BYTES: usize = 72;
 /// Access token lifetime in seconds.
 pub const ACCESS_TOKEN_SECS: i64 = 15 * 60;
 /// Refresh token (session) lifetime in seconds.
@@ -371,12 +375,14 @@ pub fn totp_code(secret_b32: &str, unix_time: u64) -> Option<String> {
 
 /// What: NIST password check. In: password, email, name. Out: `()` or the rejection reason.
 /// 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches: nothing.
+/// Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19): too_long also covers a password over
+/// MAX_PASSWORD_BYTES (72) bytes in UTF-8, the most bcrypt reads, whatever its character count.
 pub fn check_password(password: &str, email: &str, name: &str) -> Result<(), AuthError> {
     let len = password.chars().count();
     if len < MIN_PASSWORD_LEN {
         return Err(AuthError::PasswordTooShort);
     }
-    if len > MAX_PASSWORD_LEN {
+    if len > MAX_PASSWORD_LEN || password.len() > MAX_PASSWORD_BYTES {
         return Err(AuthError::PasswordTooLong);
     }
     let lower = password.to_lowercase();
@@ -723,12 +729,19 @@ impl AuthSystem {
             .conn
             .query_row("SELECT id, password_hash, email_verified_at, status FROM users WHERE email = ?1", params![email], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .optional()?;
+        // AUTH-19: only the password's first MAX_PASSWORD_BYTES (72) bytes are compared, which is all bcrypt ever
+        // read. Signup refuses longer passwords, but an account made before that rule can hold one, stored under
+        // bcrypt's silent cut; refusing it here would lock that account out, and the library has no way to redeem
+        // a reset. The cut is on bytes, as bcrypt's was, so it may split a character; known and unknown emails get
+        // the same bcrypt work. 2026-12-18, Claude Code session df5d15ac; changed the same day, Claude Code session
+        // f85a20fc: it refused such passwords, which locked old accounts out (review of PR 25).
+        let pw = &req.password.as_bytes()[..req.password.len().min(MAX_PASSWORD_BYTES)];
         let ok = match &row {
-            Some((_, Some(h), _, _)) => verify(&req.password, h).unwrap_or(false),
+            Some((_, Some(h), _, _)) => verify(pw, h).unwrap_or(false),
             _ => {
                 // same bcrypt work for unknown emails, so response time does not reveal accounts
                 let dummy = self.dummy_hash.get_or_init(|| hash("timing-equaliser-not-a-password", self.bcrypt_cost).unwrap_or_default());
-                let _ = verify(&req.password, dummy);
+                let _ = verify(pw, dummy);
                 false
             }
         };
