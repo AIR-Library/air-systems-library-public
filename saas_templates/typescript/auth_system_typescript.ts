@@ -308,7 +308,13 @@ class AuthSystem {
     return bcrypt.hash(password, salt);
   }
 
+  /**
+   * True when the password matches the stored bcrypt hash. A password over PASSWORD_MAX_BYTES is false without calling
+   * bcrypt: signup never stores one, and the bcrypt package would compare only its first 72 bytes.
+   * Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19). Touches nothing.
+   */
   private async comparePassword(password: string, hash: string): Promise<boolean> {
+    if (Buffer.byteLength(password, 'utf8') > AuthSystem.PASSWORD_MAX_BYTES) return false;
     return bcrypt.compare(password, hash);
   }
 
@@ -380,6 +386,12 @@ class AuthSystem {
 
   /** The service's own name, which is never accepted as a password. 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. */
   static readonly SERVICE_NAME = 'SaasAuth';
+  /**
+   * The most bcrypt reads of a password, in UTF-8 bytes. The bcrypt package ignores the rest, so a longer password
+   * that starts like the real one would sign in; and the 64-character rule counts characters, so 37 two-byte letters
+   * (74 bytes) passed it. AUTH-19, 2026-12-18, Claude Code session df5d15ac.
+   */
+  static readonly PASSWORD_MAX_BYTES = 72;
 
   /**
    * The reason a password is rejected, or null when it is accepted.
@@ -390,11 +402,14 @@ class AuthSystem {
    * Why: AUTH-03 as amended 2026-11-10 (NIST SP 800-63B-4 rules). The old blocklist held only short entries, which
    * the length check always caught first, and compared the email and name case-sensitively.
    * 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches nothing.
+   * Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19): 'too_long' also covers a password of 64 characters or
+   * fewer that is over PASSWORD_MAX_BYTES (72) bytes in UTF-8, the most bcrypt reads.
    */
   static passwordRejection(password: string, email: string, name: string): 'too_short' | 'too_long' | 'blocklisted' | null {
     const length = Array.from(password).length;
     if (length < 15) return 'too_short';
     if (length > 64) return 'too_long';
+    if (Buffer.byteLength(password, 'utf8') > AuthSystem.PASSWORD_MAX_BYTES) return 'too_long';
     const lowered = password.toLowerCase();
     if (
       AuthSystem.PASSWORD_BLOCKLIST.has(lowered) ||

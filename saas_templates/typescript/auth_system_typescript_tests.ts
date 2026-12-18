@@ -308,6 +308,27 @@ describe('AuthSystem', () => {
       expect(db.users).toHaveLength(0);
     });
 
+    // AUTH-19
+    // 2026-12-18, Claude Code session df5d15ac: a password of 64 characters or fewer that is over 72 bytes in UTF-8 is
+    // refused, never crashed. 37 x "\u00e9" (37 characters, 74 bytes) is too_long at signup and stores nothing; with
+    // 36 x "\u00e9" (72 bytes, the most bcrypt reads) as the real password, logging in with 37 x "\u00e9" is
+    // invalid_credentials, and the real one still signs in. The bcrypt package reads only 72 bytes, so before the fix
+    // signup took the longer password and it signed in.
+    it('password over 72 bytes → too_long at signup, invalid_credentials at login', async () => {
+      const tooLong = '\u00e9'.repeat(37); // 37 characters, 74 bytes
+      const atLimit = '\u00e9'.repeat(36); // 36 characters, 72 bytes
+      expect(await auth.signup('long@example.com', tooLong, 'Long Password', '10.0.0.19'))
+        .toEqual(refused('password_rejected', 400, { reason: 'too_long' }));
+      expect(db.users).toHaveLength(0);
+      expect(await auth.signup('long@example.com', atLimit, 'Long Password', '10.0.0.19'))
+        .toMatchObject({ status: 'pending_verification' });
+      expect(await auth.verify_email('long@example.com', mail[0].code)).toMatchObject({ status: 'verified' });
+      expect(await auth.login('long@example.com', tooLong, 'device123', '1.2.3.4'))
+        .toMatchObject({ error: 'invalid_credentials' });
+      expect(await auth.login('long@example.com', atLimit, 'device123', '1.2.3.4'))
+        .toMatchObject({ status: 'authenticated' });
+    });
+
     // AUTH-04
     it('signup IP rate limit → {error: "too_many_signups_from_ip"}', async () => {
       for (let i = 0; i < 5; i++) {
