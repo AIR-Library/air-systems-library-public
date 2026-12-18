@@ -635,3 +635,18 @@ fn test_service_refuses_to_start_without_a_32_byte_secret_key() {
     assert_eq!(sys.hash_secret("123456"), sha256_hex("123456"));
     assert_ne!(sys.hash_secret("123456"), plain_sha256_hex("123456"));
 }
+
+/// What: AUTH-20: text that is not valid Unicode cannot reach this template, so it can never be hashed, stored or
+/// crash a flow: a Rust String is always valid UTF-8. A lone surrogate (UTF-16 0xD800) and a byte that is not UTF-8
+/// (0xFF) cannot become a String, and serde_json refuses a JSON string holding a lone surrogate escape, so a request
+/// that carries one is refused before it is parsed. In: none. Out: panics on a wrong answer. Why: AUTH-20 (the
+/// owner's "fix the Python lone surrogate crash", made one rule for all 8 languages). 2026-12-18, Claude Code
+/// session f85a20fc. Touches: nothing.
+// AUTH-20
+#[test]
+fn test_broken_text_cannot_become_a_string() {
+    assert!(String::from_utf16(&[0xD800]).is_err());
+    assert!(String::from_utf8(vec![b'a', 0xFF]).is_err());
+    assert!(serde_json::from_str::<String>("\"\\ud800\"").is_err());
+    assert_eq!(serde_json::from_str::<String>("\"\\u00e9\"").unwrap(), "\u{e9}"); // a valid escape still parses
+}

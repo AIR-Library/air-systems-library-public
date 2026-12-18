@@ -374,6 +374,9 @@ pub fn totp_code(secret_b32: &str, unix_time: u64) -> Option<String> {
 }
 
 /// What: NIST password check. In: password, email, name. Out: `()` or the rejection reason.
+/// AUTH-20 (2026-12-18, Claude Code session f85a20fc): there is no invalid_characters check here, because a &str is
+/// always valid UTF-8: a lone surrogate or a byte that is not UTF-8 cannot become one, and serde_json refuses a lone
+/// surrogate escape, so such text never reaches any flow (test_broken_text_cannot_become_a_string).
 /// 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches: nothing.
 /// Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19): too_long also covers a password over
 /// MAX_PASSWORD_BYTES (72) bytes in UTF-8, the most bcrypt reads, whatever its character count.

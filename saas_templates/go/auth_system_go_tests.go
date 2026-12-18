@@ -239,6 +239,75 @@ func TestPasswordOver72BytesRefusedAtSignupCutAtLogin(t *testing.T) {
 	}
 }
 
+// AUTH-20
+// TestBrokenTextNeverHashedOrStored: text that is not valid UTF-8 ("\xff") is never hashed or stored, and no flow
+// panics: signup answers invalid_email or password_rejected / invalid_characters and stores nothing; login answers
+// invalid_credentials for such an email or password, while an account made before AUTH-20 from those same password
+// bytes still signs in; a broken device id is not stored; codes and tokens get their wrong-code answers.
+// In: nothing. Out: test failures. Why: AUTH-20. 2026-12-18, Claude Code session f85a20fc. Touches: in-memory SQLite.
+func TestBrokenTextNeverHashedOrStored(t *testing.T) {
+	as, err := newTestAuth(t)
+	if err != nil {
+		t.Fatalf("NewAuthSystem failed: %v", err)
+	}
+	ctx := context.Background()
+	ip := "192.0.2.20"
+	bad := "\xff"
+	good := "StrongPassword!12345"
+	badEmail := "bad" + bad + "@example.com"
+	check := func(what string, resp jsonResponse, key, want string) {
+		t.Helper()
+		if resp[key] != want {
+			t.Fatalf("%s: expected %s %q, got %v", what, key, want, resp)
+		}
+	}
+	check("signup, broken email", as.Signup(ctx, badEmail, good, "Name", ip), "error", "invalid_email")
+	resp := as.Signup(ctx, "u20@example.com", good+bad, "Name", ip)
+	check("signup, broken password", resp, "reason", "invalid_characters")
+	check("signup, broken password", resp, "error", "password_rejected")
+	var users int
+	if err := as.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&users); err != nil || users != 0 {
+		t.Fatalf("refused signups must store no user: %d %v", users, err)
+	}
+	if resp := as.Signup(ctx, "u20@example.com", good, "Name", ip); resp["success"] != true {
+		t.Fatalf("signup failed: %v", resp)
+	}
+	userID, err := as.getUserIDByEmail(ctx, "u20@example.com")
+	if err != nil {
+		t.Fatalf("getUserIDByEmail failed: %v", err)
+	}
+	check("verify_email, broken code", as.VerifyEmail(ctx, "u20@example.com", bad), "error", "code_invalid")
+	check("verify_email, broken email", as.VerifyEmail(ctx, badEmail, "123456"), "error", "code_invalid")
+	code, err := as.getLatestVerificationCode(ctx, userID, "email")
+	if err != nil {
+		t.Fatalf("getLatestVerificationCode failed: %v", err)
+	}
+	if resp := as.VerifyEmail(ctx, "u20@example.com", code); resp["error"] != nil {
+		t.Fatalf("the right code after one broken try should verify: %v", resp)
+	}
+	check("resend, broken email", as.ResendVerification(ctx, badEmail), "status", "sent")
+	check("login, broken email", as.Login(ctx, badEmail, good, "dev20", ip), "error", "invalid_credentials")
+	check("login, broken password", as.Login(ctx, "u20@example.com", good+bad, "dev20", ip), "error", "invalid_credentials")
+	check("login, broken device id", as.Login(ctx, "u20@example.com", good, "dev"+bad, ip), "status", "authenticated")
+	var device string
+	if err := as.db.QueryRowContext(ctx, `SELECT device_id FROM sessions`).Scan(&device); err != nil || device != "" {
+		t.Fatalf("a broken device id must not be stored: %q %v", device, err)
+	}
+	// An account made before AUTH-20 from the same password bytes still signs in (login stays compatible).
+	legacy, err := bcrypt.GenerateFromPassword([]byte(good+bad), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("GenerateFromPassword failed: %v", err)
+	}
+	if _, err := as.db.ExecContext(ctx, `UPDATE users SET password_hash = ? WHERE email = ?`, string(legacy), "u20@example.com"); err != nil {
+		t.Fatalf("storing the legacy hash failed: %v", err)
+	}
+	check("login, legacy broken password", as.Login(ctx, "u20@example.com", good+bad, "dev20", ip), "status", "authenticated")
+	check("token_refresh, broken token", as.TokenRefresh(ctx, bad), "error", "invalid_token")
+	check("verify_access_token, broken token", as.VerifyAccessToken(ctx, bad), "error", "invalid_token")
+	check("oauth_callback, broken state", as.OAuthCallback(ctx, "google", "code", bad), "error", "invalid_state")
+	check("mfa_challenge, broken id", as.MFAChallenge(ctx, bad, "123456"), "error", "invalid_code")
+}
+
 // AUTH-04
 func TestSignupIPRateLimit(t *testing.T) {
 	as, err := newTestAuth(t)
