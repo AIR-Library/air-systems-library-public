@@ -38,6 +38,22 @@ jobs:
       - name: Tool tests
         run: python -m unittest tools/test_tools.py -v
 
+  # [2026-12-18, Claude Code session 6ba3ce59] The first executable (executables/saas_workspace, from blueprint
+  # BP-SAAS): ten Python systems joined into one service, tested end to end through its own HTTP server.
+  executables:
+    name: executables
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      - name: Install the systems' packages
+        run: python -m pip install -r executables/saas_workspace/requirements.txt
+      - name: Team workspace end to end
+        working-directory: executables/saas_workspace
+        run: python -m pytest tests -q
+
   suites:
     name: ${{ matrix.lang }}
     runs-on: ubuntu-24.04
