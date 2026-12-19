@@ -198,6 +198,18 @@ function hashSecret(value) {
 }
 
 /**
+ * True when s is a string that is not valid Unicode: it holds a surrogate without its partner (JSON "\ud800" decodes
+ * to one). Node turns such text into U+FFFD when it hashes or stores it, so it would be hashed and stored as
+ * something else. Such text is never hashed or stored, and each flow answers it as it answers a wrong value.
+ * In: any value (only a string can be broken). Out: true or false. Needs Node 20+ (String.prototype.isWellFormed).
+ * Why: AUTH-20, the owner's "text that is not valid Unicode is never stored and never crashes a flow".
+ * 2026-12-18, Claude Code session c4cf3358. Touches: nothing.
+ */
+function isBrokenText(s) {
+  return typeof s === 'string' && !s.isWellFormed();
+}
+
+/**
  * Constant-time comparison of two hex digests. In: two strings (either may be null). Out: true when equal.
  * Why: the spec compares stored secrets in constant time (AUTH-16). Added 2026-11-10,
  * session_012zDydZCZ4AChqhEZ4oVtaP. Touches: nothing.
@@ -257,6 +269,9 @@ function generateToken(user) {
  * [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] spec d270fa3: keyed HMAC for stored secrets: secrets are now stored and compared as HMAC-SHA256 under AUTH_SECRET_KEY (was a plain SHA-256).
  */
 async function createSession(user, ip, device_id) {
+  // AUTH-20 (2026-12-18, Claude Code session c4cf3358): a device id that is not valid Unicode is not stored; the session
+  // is stored without one. Login, MFA and OAuth all store sessions here.
+  if (isBrokenText(device_id)) device_id = null;
   const db = await dbPromise;
   const session_id = uuidv4();
   const refresh_token = `${session_id}.${crypto.randomBytes(32).toString('hex')}`;
@@ -319,7 +334,7 @@ function clearLoginFail(ip, userId) {
 }
 
 /**
- * checkPasswordStrength(password, email, name) -> null | "too_short" | "too_long" | "blocklisted".
+ * checkPasswordStrength(password, email, name) -> null | "invalid_characters" | "too_short" | "too_long" | "blocklisted".
  * In: the candidate password and the user's own email and name. Out: null when the password is accepted,
  * otherwise the spec's rejection reason. Checks run too_short (< 15), too_long (> 64), blocklisted (bundled
  * list, or the user's own email / name / the service name) and the first failure wins, so "password123" is
@@ -328,8 +343,11 @@ function clearLoginFail(ip, userId) {
  * 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches nothing.
  * Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19): too_long also covers a password of 64 characters or fewer
  * that is over PASSWORD_MAX_BYTES (72) bytes in UTF-8, the most bcrypt reads.
+ * Changed 2026-12-18, Claude Code session c4cf3358 (AUTH-20): a password that is not valid Unicode (isBrokenText) is
+ * "invalid_characters", checked before the others, so every language answers the same near the 72-byte limit.
  */
 function checkPasswordStrength(password, email, name) {
+  if (isBrokenText(password)) return 'invalid_characters';
   if (password.length < 15) return 'too_short';
   if (password.length > 64) return 'too_long';
   if (Buffer.byteLength(password, 'utf8') > PASSWORD_MAX_BYTES) return 'too_long';
@@ -353,6 +371,10 @@ async function signup(email, password, name, ip) {
   const db = await dbPromise;
   if (isRateLimitedSignup(ip)) {
     return fail(429, 'too_many_signups_from_ip', 'Rate limit exceeded');
+  }
+  // AUTH-20 (2026-12-18, Claude Code session c4cf3358): an email that is not valid Unicode is never looked up or stored.
+  if (isBrokenText(email)) {
+    return fail(400, 'invalid_email', 'The email is not valid text');
   }
   const existing = await db.get(`SELECT id FROM users WHERE email = ?`, email);
   if (existing) {
@@ -402,11 +424,16 @@ async function signup(email, password, name, ip) {
  * stays 400 code_expired. In: email, code. Out: as above. Touches: users, verification_codes, audit_log.
  */
 async function verify_email(email, code) {
+  // AUTH-20 (2026-12-18, Claude Code session c4cf3358): no account can hold an email that is not valid Unicode, so it
+  // gets the answer for an email with no account, without a lookup.
+  if (isBrokenText(email)) return fail(400, 'code_invalid', 'Invalid code');
   const db = await dbPromise;
   const user = await db.get(`SELECT * FROM users WHERE email = ?`, email);
   if (!user) return fail(400, 'code_invalid', 'Invalid code'); // Phase B.4 (af92d76): was invalid_code
   if (user.email_verified_at) return fail(409, 'already_verified', 'Already verified');
-  const presented = hashSecret(code == null ? '' : code);
+  // AUTH-20 (2026-12-18, Claude Code session c4cf3358): a code that is not valid Unicode is never hashed; it is compared
+  // as '', which matches no code, so it is a counted wrong try like any other.
+  const presented = isBrokenText(code) ? '' : hashSecret(code == null ? '' : code);
   const rows = await db.all(`SELECT * FROM verification_codes WHERE user_id = ? AND type = 'email'`, user.id);
   // Phase B.3 (auth flow 2 "Attempts"): COUNT THE TRY FIRST, one conditional write per code that still has tries
   // left; only the codes whose write succeeded are compared. Once the user's codes have taken 5 wrong tries, every
@@ -462,6 +489,12 @@ function isRateLimitedResend(email) {
  * 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches: users (read), verification_codes, audit_log, the mailer.
  */
 async function resend_verification(email) {
+  // AUTH-20 (2026-12-18, Claude Code session c4cf3358): no account can hold an email that is not valid Unicode, so it
+  // gets the unknown-email answer and nothing is sent; it is not counted, since counting would keep it in memory.
+  if (isBrokenText(email)) {
+    logWhyChain('resend_verification', ['email_valid:failed']);
+    return { success: true, status: 'sent' };
+  }
   const key = typeof email === 'string' ? email : '';
   if (isRateLimitedResend(key)) {
     logWhyChain('resend_verification', ['rate_limit_email_1h:failed']);
@@ -501,6 +534,11 @@ async function resend_verification(email) {
  * TOTP code is no longer written to the database). Touches: users (read), sessions, verification_codes, audit_log.
  */
 async function login(email, password, device_id, ip) {
+  // AUTH-20 (2026-12-18, Claude Code session c4cf3358): an email that is not valid Unicode can match no account: 401
+  // invalid_credentials, not counted. A password that is not valid Unicode is compared as before: bcryptjs hashed it
+  // its own way, so an account made before AUTH-20 may hold one and must still sign in. A broken device id is not
+  // stored (createSession).
+  if (isBrokenText(email)) return fail(401, 'invalid_credentials', 'Invalid credentials');
   const db = await dbPromise;
   const user = await db.get(`SELECT * FROM users WHERE email = ?`, email);
   if (!user || !user.email_verified_at || !user.password_hash) {
@@ -568,7 +606,8 @@ async function oauth_callback(provider, code, state, ip, device_id, binding = nu
   const client = settings.oauthProviders[provider];
   if (!client) return fail(400, 'unknown_provider', 'OAuth provider is not configured');
   const db = await dbPromise;
-  const stateRow = typeof state === 'string' && state.length > 0
+  // AUTH-20 (2026-12-18, Claude Code session c4cf3358): a state that is not valid Unicode is never hashed.
+  const stateRow = typeof state === 'string' && state.length > 0 && !isBrokenText(state)
     ? await db.get(`SELECT * FROM oauth_states WHERE state_hash = ?`, hashSecret(state))
     : null;
   const bindingOk = stateRow && (stateRow.binding_hash == null
@@ -639,8 +678,10 @@ async function oauth_callback(provider, code, state, ip, device_id, binding = nu
  */
 async function mfa_challenge(challenge_id, code, ip, device_id) {
   const db = await dbPromise;
+  // AUTH-20 (2026-12-18, Claude Code session c4cf3358): an id that is not valid Unicode is looked up as '', which matches
+  // nothing; a code must be six digits, so a broken one is a wrong code without being compared.
   const record = await db.get(`
-    SELECT * FROM verification_codes WHERE id = ? AND type = 'mfa'`, challenge_id);
+    SELECT * FROM verification_codes WHERE id = ? AND type = 'mfa'`, isBrokenText(challenge_id) ? '' : challenge_id);
   if (!record) return fail(401, 'invalid_code', 'Invalid challenge');
   if (Date.parse(record.expires_at) < nowMs()) {
     return fail(401, 'code_expired', 'Challenge expired');
@@ -670,6 +711,8 @@ async function mfa_challenge(challenge_id, code, ip, device_id) {
  */
 async function token_refresh(refresh_token) {
   const db = await dbPromise;
+  // AUTH-20 (2026-12-18, Claude Code session c4cf3358): a token that is not valid Unicode never matches this pattern, so
+  // it is never hashed.
   const match = typeof refresh_token === 'string' ? /^([0-9a-f-]{36})\.[0-9a-f]{64}$/.exec(refresh_token) : null;
   const session = match ? await db.get(`SELECT * FROM sessions WHERE id = ?`, match[1]) : null;
   if (!session || !safeEqualHex(hashSecret(refresh_token), session.refresh_token_hash)) {
@@ -695,6 +738,8 @@ async function token_refresh(refresh_token) {
  * statuses on errors). Touches: users (read).
  */
 async function verify_access_token(token) {
+  // AUTH-20 (2026-12-18, Claude Code session c4cf3358): a token that is not valid Unicode is never decoded.
+  if (isBrokenText(token)) return fail(401, 'invalid_token', 'Invalid token');
   let payload;
   try {
     payload = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });

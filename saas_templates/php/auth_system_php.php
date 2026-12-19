@@ -235,6 +235,15 @@ class AuthSystem {
     public static function secretHash(string $secret): string { return hash_hmac('sha256', $secret, self::secretKey()); }
 
     /**
+     * True when $s is text that is not valid UTF-8: a stray byte such as 0xFF, or the three bytes of a lone surrogate.
+     * PHP strings hold any bytes and SQLite stores them as given, so such text would be stored as is. It is never
+     * hashed or stored, and each flow answers it as it answers a wrong value. Input: $s. Output: true or false.
+     * Why: AUTH-20, the owner's "text that is not valid Unicode is never stored and never crashes a flow".
+     * 2026-12-18, Claude Code session c4cf3358. Touches: nothing.
+     */
+    public static function isBrokenText(string $s): bool { return !mb_check_encoding($s, 'UTF-8'); }
+
+    /**
      * Create a session row and return its id and refresh token. The refresh token is 32 random bytes as hex; only
      * its HMAC-SHA256 is stored (refresh_token_hash), so a database read hands out no usable token.
      * Inputs: user id, ip, device id. Output: {session_id, refresh_token}. Why: AUTH-16; login, MFA and OAuth each
@@ -343,8 +352,11 @@ class AuthSystem {
      * merely contained the name, and an empty name rejected every password. 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches: nothing.
      * Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19): too_long also covers a password of 64 characters or
      * fewer that is over PASSWORD_MAX_BYTES (72) bytes (strlen counts bytes), the most bcrypt reads.
+     * Changed 2026-12-18, Claude Code session c4cf3358 (AUTH-20): a password that is not valid UTF-8 (isBrokenText) is
+     * invalid_characters, checked before the others, so every language answers the same near the 72-byte limit.
      */
     public static function passwordRejection(string $password, string $email, string $name): ?string {
+        if (self::isBrokenText($password)) return 'invalid_characters';
         $len = mb_strlen($password, 'UTF-8');
         if ($len < 15) return 'too_short';
         if ($len > 64) return 'too_long';
@@ -365,6 +377,10 @@ class AuthSystem {
         $now = self::t();
         if (self::attempt('signup:' . $ip, 86400, false) >= 5) {
             return ['status_code'=>429,'body'=>['error'=>'too_many_signups_from_ip','message'=>'Rate limit exceeded']];
+        }
+        // AUTH-20 (2026-12-18, Claude Code session c4cf3358): an email that is not valid UTF-8 is never looked up or stored.
+        if (self::isBrokenText($email)) {
+            return ['status_code'=>400,'body'=>['error'=>'invalid_email','message'=>'The email is not valid text']];
         }
         // Email unique
         $stmt = $db->prepare('SELECT id FROM users WHERE email = ?');
@@ -413,6 +429,9 @@ class AuthSystem {
      */
     public static function verify_email(string $email, string $code): array {
         $db = Database::get();
+        // AUTH-20 (2026-12-18, Claude Code session c4cf3358): no account can hold an email that is not valid UTF-8, so it
+        // gets the answer for an email with no account, without a lookup.
+        if (self::isBrokenText($email)) return ['status_code'=>400,'body'=>['error'=>'code_invalid','message'=>'Invalid code']];
         $stmt = $db->prepare('SELECT id,email_verified_at FROM users WHERE email=?');
         $stmt->execute([$email]);
         $user = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -421,7 +440,9 @@ class AuthSystem {
         $stmt = $db->prepare('SELECT id,code_hash,expires_at FROM verification_codes WHERE user_id=? AND type=\'email\' ORDER BY rowid');
         $stmt->execute([$user['id']]);
         $row = null;
-        $given = self::secretHash($code);
+        // AUTH-20 (2026-12-18, Claude Code session c4cf3358): a code that is not valid UTF-8 is never hashed; it is compared
+        // as '', which matches no code, so it is a counted wrong try like any other.
+        $given = self::isBrokenText($code) ? '' : self::secretHash($code);
         foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $vc) {
             if ($vc['code_hash'] !== null && hash_equals((string)$vc['code_hash'], $given)) { $row = $vc; }
         }
@@ -463,6 +484,12 @@ class AuthSystem {
      * Touches: the database (auth_attempts, users read, verification_codes, audit_log), the injected mailer.
      */
     public static function resend_verification(string $email): array {
+        // AUTH-20 (2026-12-18, Claude Code session c4cf3358): no account can hold an email that is not valid UTF-8, so it
+        // gets the unknown-email answer and nothing is sent; it is not counted, since counting would store it.
+        if (self::isBrokenText($email)) {
+            self::logWhy('resend_verification', ['email_valid:failed']);
+            return ['status_code'=>202,'body'=>['success'=>true,'status'=>'sent']];
+        }
         $db = Database::get();
         $now = self::t();
         $bucket = 'resend:' . $email;
@@ -510,6 +537,14 @@ class AuthSystem {
      */
     // 3. login
     public static function login(string $email, string $password, string $device_id, string $ip): array {
+        // AUTH-20 (2026-12-18, Claude Code session c4cf3358): an email that is not valid UTF-8 can match no account: 401
+        // invalid_credentials, not counted. A password that is not valid UTF-8 is compared as before: password_hash()
+        // hashed its bytes as given, so an account made before AUTH-20 may hold one and must still sign in. A device id
+        // that is not valid UTF-8 is not stored (in sessions or in the audit log): the session is stored without one.
+        if (self::isBrokenText($email)) {
+            return ['status_code'=>401,'body'=>['error'=>'invalid_credentials','message'=>'Invalid credentials']];
+        }
+        if (self::isBrokenText($device_id)) $device_id = '';
         $db = Database::get();
         $stmt = $db->prepare('SELECT * FROM users WHERE email=?');
         $stmt->execute([$email]);
@@ -572,7 +607,7 @@ class AuthSystem {
      * Touches: the database (oauth_states).
      */
     private static function consumeOauthState(string $provider, string $state): bool {
-        if ($state === '') return false;
+        if ($state === '' || self::isBrokenText($state)) return false;   // AUTH-20 (2026-12-18, session c4cf3358): never hashed
         $hash = self::secretHash($state);
         $stmt = Database::get()->prepare('DELETE FROM oauth_states WHERE state_hash=? AND provider=? AND expires_at > ?');
         $stmt->execute([$hash, $provider, self::t()]);
@@ -661,9 +696,12 @@ class AuthSystem {
     public static function mfa_challenge(string $challenge_id, string $code): array {
         $db = Database::get();
         $stmt = $db->prepare('SELECT vc.user_id,vc.expires_at,u.mfa_secret,u.email,u.tier,u.status FROM verification_codes vc JOIN users u ON vc.user_id=u.id WHERE vc.id=? AND vc.type=\'mfa\'');
-        $stmt->execute([$challenge_id]);
+        // AUTH-20 (2026-12-18, Claude Code session c4cf3358): an id or code that is not valid UTF-8 is looked up or compared
+        // as '', which matches nothing: invalid_challenge or invalid_code.
+        $stmt->execute([self::isBrokenText($challenge_id) ? '' : $challenge_id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$row) return ['status_code'=>400,'body'=>['error'=>'invalid_challenge','message'=>'Challenge not found']];
+        if (self::isBrokenText($code)) $code = '';
         if (self::t() > strtotime($row['expires_at'])) return ['status_code'=>400,'body'=>['error'=>'challenge_expired','message'=>'Challenge expired']];
         // 2026-10-08 fix: was `if (!self::totp(...) === $code)`, which compares false with the code and
         // therefore accepted ANY code. Constant-time compare, current step plus one step of drift.
@@ -699,7 +737,8 @@ class AuthSystem {
     // 6. token_refresh
     public static function token_refresh(string $refresh_token): array {
         $db = Database::get();
-        $given = self::secretHash($refresh_token);
+        // AUTH-20 (2026-12-18, Claude Code session c4cf3358): a token that is not valid UTF-8 is never hashed; '' matches no session.
+        $given = self::isBrokenText($refresh_token) ? '' : self::secretHash($refresh_token);
         $stmt = $db->prepare('SELECT * FROM sessions WHERE refresh_token_hash=?');
         $stmt->execute([$given]);
         $session = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -726,6 +765,9 @@ class AuthSystem {
      */
     // 7. verify_access_token
     public static function verify_access_token(string $token): array {
+        if (self::isBrokenText($token)) {   // AUTH-20 (2026-12-18, Claude Code session c4cf3358): never decoded
+            return ['status_code'=>401,'body'=>['error'=>'invalid_token','message'=>'Invalid token']];
+        }
         try {
             $payload = self::jwtDecode($token);
         } catch (Exception $e) {
