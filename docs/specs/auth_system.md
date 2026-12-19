@@ -30,6 +30,7 @@ name or in a comment on the line above it (for example `# AUTH-01`), so a missin
 | `AUTH-17` | verify_email: a wrong code is 400 code_invalid; after 5 wrong codes the right code is also 400 code_invalid; after 4 wrong codes the right one verifies; a newly sent code works again |
 | `AUTH-18` | resend_verification: a code spent by 5 wrong tries is replaced, and the new code verifies; a 4th resend within the hour is 429 too_many_requests; an unknown and a verified email get the same 202 sent and no email |
 | `AUTH-19` | a password of 64 characters or fewer that is over 72 bytes in UTF-8 (37 x "é": 37 characters, 74 bytes): signup → 400 {error: "password_rejected", reason: "too_long"} and no user is stored; login checks only its first 72 bytes: a verified account whose stored hash is bcrypt of those 72 bytes (an account made before this rule) signs in with all 74, and an account with another password → 401 {error: "invalid_credentials"}; neither call throws |
+| `AUTH-20` | text that is not valid Unicode (a lone surrogate, or bytes that are not UTF-8) is never hashed or stored, and no flow throws on it: signup → 400 {error: "invalid_email"} for such an email and 400 {error: "password_rejected", reason: "invalid_characters"} for such a password, no user stored; login → 401 {error: "invalid_credentials"} for such an email (not counted) or password, while an account made before this rule from that same password still signs in where the old bcrypt library accepted it; a broken device_id is not stored; codes, tokens, OAuth states and MFA challenge ids get the answer a wrong value gets |
 
 ## Contract
 
@@ -38,6 +39,8 @@ FLOWS TO BUILD (exact sequence — no deviations):
 
   1. signup(email, password, name)
      Gates: email_unique, password_strength (see PASSWORD RULES below), rate_limit_ip_24h (5 max)
+     An email that is not valid Unicode is 400 {error: "invalid_email"}, answered before the email lookup;
+     nothing is stored. Amended 2026-12-18 (AUTH-20).
 
      PASSWORD RULES -- NIST SP 800-63B-4. These apply everywhere password_strength is checked
      (signup, password change, password reset). MFA is optional in this system, so a password is
@@ -50,13 +53,19 @@ FLOWS TO BUILD (exact sequence — no deviations):
          password that differs only after byte 72 signs in too) or raise an error (Python's bcrypt 5
          does, and signup crashed). 64 ASCII characters always fit; 37 two-byte letters such as "é"
          (74 bytes) do not. Amended 2026-12-18 (AUTH-19).
+       - REFUSE text that is not valid Unicode (a lone surrogate, or bytes that are not UTF-8) as
+         invalid_characters, checked FIRST: it cannot be written as UTF-8, so bcrypt would hash
+         something else or raise, and its byte count differs by language (a lone surrogate counts 3
+         bytes in Python, C# and JavaScript but 1 in Java), so checking it after too_long would answer
+         differently near 72 bytes. Printable text is never refused. Amended 2026-12-18 (AUTH-20).
        - DO NOT require character types -- no "must contain upper/digit/special" rule of any kind
          ("SHALL NOT impose other composition rules")
        - REJECT any password on a blocklist of commonly used, expected or compromised values
          ("SHALL be required to choose a different password"): ship a bundled common-passwords
          list, and also reject the user's own email / name / the service name as the password
        - never store a password hint; never force periodic password changes
-     On rejection return {error: "password_rejected", reason: "too_short" | "too_long" | "blocklisted"}
+     On rejection return {error: "password_rejected",
+                          reason: "invalid_characters" | "too_short" | "too_long" | "blocklisted"}
      Checks run in that order and the first failure wins ("password123" is too_short, not blocklisted).
      -- never a message asking for upper-case, digits or symbols.
      Action: create user with status='unverified', hash password, send verification email
@@ -167,6 +176,18 @@ IMPLEMENTATION REQUIREMENTS:
     an injected provider client (never uses the code itself as an identity). Amended 2026-11-10 (Phase B.2).
   - Database: audit_log table (timestamp, actor_id, action, resource_type, resource_id, old_value, new_value)
   - Database: verification_codes table (id, user_id, code_hash, created_at, expires_at, type='email'|'mfa')
+  - Text that is not valid Unicode (AUTH-20): a lone surrogate (JSON "\ud800" decodes to one) or bytes that
+    are not UTF-8 is never hashed or stored, and no flow throws on it; each flow answers it as it answers a
+    wrong value. Signup: email → invalid_email, password → invalid_characters. Login: email → 401
+    invalid_credentials before the rate limit, not counted. verify_email: email → the answer for an email
+    with no account; code → a counted wrong try. resend_verification: 202 sent, no email, not counted.
+    MFA challenge id or code, refresh token, OAuth state, access token → their wrong-value answers.
+    device_id → the session is stored without one. Login stays compatible with what was stored, as
+    AUTH-19 does: where the old bcrypt library replaced such a password instead of raising (jBCrypt: "?";
+    node bcrypt: U+FFFD; bcryptjs: its own bytes) or hashed its raw bytes (Go, PHP), an account may hold
+    one, so login compares it as before and that account still signs in; where the library raised (Python's
+    bcrypt, BCrypt.Net), no account can hold one, so login answers 401 without calling bcrypt. Rust cannot
+    receive such text. Not covered yet: name, the OAuth provider name, ip. Amended 2026-12-18 (AUTH-20).
 
 TESTS REQUIRED:
   - **AUTH-01** signup happy path (valid email, strong password) → user created, email sent
@@ -188,4 +209,5 @@ TESTS REQUIRED:
   - **AUTH-17** verify_email: a wrong code is 400 code_invalid; after 5 wrong codes the right code is also 400 code_invalid; after 4 wrong codes the right one verifies; a newly sent code works again
   - **AUTH-18** resend_verification: a code spent by 5 wrong tries is replaced, and the new code verifies; a 4th resend within the hour is 429 too_many_requests; an unknown and a verified email get the same 202 sent and no email
   - **AUTH-19** a password of 64 characters or fewer that is over 72 bytes in UTF-8 (37 x "é"): signup → 400 {error: "password_rejected", reason: "too_long"}, no user stored; login checks only its first 72 bytes: a verified account whose stored hash is bcrypt of those 72 bytes (an account made before this rule) signs in with all 74, and an account with another password → 401 {error: "invalid_credentials"}; neither call throws
+  - **AUTH-20** text that is not valid Unicode (a lone surrogate, or bytes that are not UTF-8): signup → 400 {error: "invalid_email"} for such an email, 400 {error: "password_rejected", reason: "invalid_characters"} for such a password, no user stored; login → 401 {error: "invalid_credentials"} for such an email (not counted) or password, while an account made before this rule from that same password still signs in where the old bcrypt library accepted it; a broken device_id is not stored; codes, tokens, OAuth states and MFA challenge ids get the answer a wrong value gets; no flow throws
 ```

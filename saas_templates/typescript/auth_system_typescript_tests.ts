@@ -346,6 +346,62 @@ describe('AuthSystem', () => {
     });
   });
 
+  describe('broken text', () => {
+    // AUTH-20
+    // 2026-12-18, Claude Code session c4cf3358: text that is not valid Unicode (a lone surrogate; JSON "\ud800" decodes
+    // to one) is never hashed or stored, and no flow throws on it: signup answers invalid_email or password_rejected /
+    // invalid_characters and stores nothing; verify_email answers code_invalid for such an email and counts such a code
+    // as a wrong try; resend answers sent, sends nothing and counts nothing; login answers invalid_credentials for such
+    // an email or password, while an account made before AUTH-20 from the same password (bcrypt hashed the surrogate as
+    // U+FFFD) still signs in; a broken device id is not stored; tokens, OAuth states and MFA ids and codes get their
+    // wrong-value answers. Last, nothing the service stored (users, codes, sessions, audit log, OAuth) holds it.
+    it('broken text is never hashed or stored and never throws', async () => {
+      const lone = '\ud800';
+      const email = 'u20@example.com';
+      const badEmail = `u20${lone}@example.com`;
+      expect(await auth.signup(badEmail, STRONG, 'Name', '10.0.0.20')).toEqual(refused('invalid_email', 400));
+      expect(await auth.signup(email, STRONG + lone, 'Name', '10.0.0.20'))
+        .toEqual(refused('password_rejected', 400, { reason: 'invalid_characters' }));
+      expect(db.users).toHaveLength(0);
+      await auth.signup(email, STRONG, 'Name', '10.0.0.20');
+      const { code } = mail[mail.length - 1];
+
+      expect(await auth.verify_email(email, lone.repeat(6))).toEqual(refused('code_invalid', 400));
+      expect(await auth.verify_email(badEmail, '123456')).toEqual(refused('code_invalid', 400));
+      expect(await auth.verify_email(email, code)).toMatchObject({ status: 'verified' });
+
+      const sent = mail.length;
+      for (let i = 0; i < 4; i++) { // 3 an hour are allowed: a counted email would be refused the 4th time
+        expect(await auth.resend_verification(badEmail)).toEqual({ status: 'sent', http_status: 202 });
+      }
+      expect(mail).toHaveLength(sent);
+
+      expect(await auth.login(badEmail, STRONG, 'device123', '1.2.3.4')).toEqual(refused('invalid_credentials', 401));
+      expect(await auth.login(email, STRONG + lone, 'device123', '1.2.3.4')).toEqual(refused('invalid_credentials', 401));
+      expect(await auth.login(email, STRONG, `device${lone}`, '1.2.3.4')).toMatchObject({ status: 'authenticated' });
+      expect(db.sessions.map((s) => s.device_id)).toEqual(['']);
+
+      // An account made before AUTH-20 by the old signup (bcrypt.hash of the same string) still signs in: login
+      // compares as it always did.
+      const user = db.users.find((u) => u.email === email) as Row;
+      user.password_hash = await bcrypt.hash(STRONG + lone, 4);
+      expect(await auth.login(email, STRONG + lone, 'device123', '1.2.3.4')).toMatchObject({ status: 'authenticated' });
+
+      expect(await auth.token_refresh(lone)).toEqual(refused('invalid_token', 401));
+      expect(await auth.verify_access_token(lone)).toEqual(refused('invalid_token', 401));
+      expect(await auth.oauth_callback('google', 'code20', lone)).toEqual(refused('invalid_state', 400));
+      expect(await auth.mfa_challenge(lone, '123456')).toEqual(refused('invalid_code', 401));
+      user.mfa_enabled = true;
+      user.mfa_secret = speakeasy.generateSecret().base32;
+      const challenge = await auth.login(email, STRONG + lone, 'device123', '1.2.3.4');
+      expect(challenge.status).toBe('mfa_required');
+      expect(await auth.mfa_challenge(challenge.challenge_id, lone.repeat(6))).toEqual(refused('invalid_code', 401));
+
+      // JSON.stringify writes a lone surrogate as the six characters \ud800, so this finds it in any stored value.
+      expect(JSON.stringify([db.users, db.codes, db.sessions, db.audit, db.oauthLinks, db.oauthStates])).not.toContain('\\ud800');
+    });
+  });
+
   describe('verify_email', () => {
     // AUTH-05
     it('verify_email happy path → user verified, code used up', async () => {

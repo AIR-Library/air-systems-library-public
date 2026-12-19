@@ -179,6 +179,81 @@ public class AuthSystemTests {
         assertEquals("invalid_credentials", res.get("error"), String.valueOf(res));
     }
 
+    /**
+     * Text that is not valid Unicode (an unpaired surrogate, which the JSON escape for U+D800 decodes to) is never hashed
+     * or stored, and no flow throws on it: signup answers invalid_email or password_rejected / invalid_characters and
+     * stores nothing; verify_email answers invalid_email for such an email and counts such a code as a wrong try; resend
+     * answers "sent", sends nothing and counts nothing; login answers invalid_credentials for such an email or password,
+     * while an account made before AUTH-20 from that same password (jBCrypt hashed the surrogate as "?") still signs in;
+     * a broken device id is not stored; tokens, OAuth states and MFA ids and codes get their wrong-value answers.
+     * Before the fix, signup stored both the broken email and the broken password. In: none. Out: assertions.
+     * Why: AUTH-20. 2026-12-18, Claude Code session c4cf3358. Touches: the shared in-memory database.
+     */
+    // AUTH-20
+    @Test
+    public void testBrokenTextNeverHashedOrStored() {
+        String lone = "\ud800";
+        String good = "StrongPassword123456";
+        String ip = "1.2.20.20";
+        String email = "u20@example.com";
+        String badEmail = "bad" + lone + "@example.com";
+        Map<String, Object> res = AuthSystem.signup(badEmail, good, "Name", ip);
+        assertEquals("invalid_email", res.get("error"), String.valueOf(res));
+        res = AuthSystem.signup(email, good + lone, "Name", ip);
+        assertEquals("password_rejected", res.get("error"), String.valueOf(res));
+        assertEquals("invalid_characters", res.get("reason"));
+        assertEquals("0", queryString("SELECT COUNT(*) FROM users WHERE email = ?", badEmail), "no broken email stored");
+        assertEquals("0", queryString("SELECT COUNT(*) FROM users WHERE email = ?", email), "the refused signup stored no user");
+        assertEquals("pending_verification", AuthSystem.signup(email, good, "Name", ip).get("status"));
+
+        res = AuthSystem.verifyEmail(email, lone.repeat(6));
+        assertEquals("code_invalid", res.get("error"), String.valueOf(res));
+        res = AuthSystem.verifyEmail(badEmail, "123456");
+        assertEquals("invalid_email", res.get("error"), String.valueOf(res));
+        res = AuthSystem.verifyEmail(email, extractCodeFromEmail(email));
+        assertEquals("verified", res.get("status"), "the right code after one broken try verifies: " + res);
+
+        int sent = SENT.size();
+        for (int i = 0; i < 4; i++) {   // 3 an hour are allowed: a counted email would be refused the 4th time
+            res = AuthSystem.resendVerification(badEmail);
+            assertEquals("sent", res.get("status"), String.valueOf(res));
+        }
+        assertEquals(sent, SENT.size(), "nothing is sent to a broken email");
+
+        res = AuthSystem.login(badEmail, good, "device20", ip);
+        assertEquals("invalid_credentials", res.get("error"), String.valueOf(res));
+        res = AuthSystem.login(email, good + lone, "device20", ip);
+        assertEquals("invalid_credentials", res.get("error"), String.valueOf(res));
+        res = AuthSystem.login(email, good, "device" + lone, ip);
+        assertEquals("authenticated", res.get("status"), String.valueOf(res));
+        assertEquals("1", queryString("SELECT COUNT(*) FROM sessions WHERE device_id IS NULL AND user_id = "
+                + "(SELECT id FROM users WHERE email = ?)", email), "the session is stored without the broken device id");
+
+        // An account made before AUTH-20 from the same password still signs in: jBCrypt hashed the surrogate as "?",
+        // and login compares as it always did.
+        String legacyHash = org.mindrot.jbcrypt.BCrypt.hashpw(good + lone, org.mindrot.jbcrypt.BCrypt.gensalt(4));
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:h2:mem:authdb;DB_CLOSE_DELAY=-1");
+             java.sql.PreparedStatement ps = conn.prepareStatement("UPDATE users SET password_hash = ? WHERE email = ?")) {
+            ps.setString(1, legacyHash);
+            ps.setString(2, email);
+            assertEquals(1, ps.executeUpdate());
+        } catch (java.sql.SQLException e) {
+            throw new AssertionError(e);
+        }
+        res = AuthSystem.login(email, good + lone, "device20", ip);
+        assertEquals("authenticated", res.get("status"), "a legacy account still signs in: " + res);
+
+        assertEquals("invalid_token", AuthSystem.tokenRefresh(lone).get("error"));
+        assertEquals("invalid_token", AuthSystem.verifyAccessToken(lone).get("error"));
+        assertEquals("invalid_state", AuthSystem.oauthCallback("google", "code123", lone).get("error"));
+        assertEquals("invalid_code", AuthSystem.mfaChallenge(lone, "123456").get("error"));
+        enableMfa(email);
+        res = AuthSystem.login(email, good + lone, "device20", ip);
+        assertEquals("mfa_required", res.get("status"), String.valueOf(res));
+        res = AuthSystem.mfaChallenge((String) res.get("challenge_id"), lone.repeat(6));
+        assertEquals("invalid_code", res.get("error"), String.valueOf(res));
+    }
+
     // AUTH-04
     @Test
     public void testSignupIpRateLimit() {

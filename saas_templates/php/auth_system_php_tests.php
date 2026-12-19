@@ -72,6 +72,7 @@ class TestRunner {
         $this->testTokenRefreshBannedUser();
         $this->testPasswordChecksRunInOrder();
         $this->testPasswordOver72BytesRefused();
+        $this->testBrokenTextNeverHashedOrStored();
         $this->testOauthUnverifiedEmailRejected();
         $this->testRefreshTokensAndCodesStoredOnlyAsHashes();
         $this->testEveryFlowThatCreatesASessionReturnsARefreshToken();
@@ -208,6 +209,82 @@ class TestRunner {
         $this->assertEqual($res['body']['status'] ?? null, 'authenticated', '37 x e-acute on the legacy account');
         $res = AuthSystem::login('other@example.com', $tooLong, 'device1', '127.0.0.1');
         $this->assertEqual([$res['status_code'], $res['body']['error'] ?? null], [401, 'invalid_credentials'], '37 x e-acute on another account');
+    }
+    /**
+     * Text that is not valid UTF-8 (a stray 0xFF byte) is never hashed or stored, and no flow fails on it: signup
+     * answers 400 invalid_email or password_rejected / invalid_characters and stores nothing; verify_email answers
+     * code_invalid for such an email and counts such a code as a wrong try; resend answers 202 sent, sends nothing and
+     * counts nothing; login answers 401 invalid_credentials for such an email or password, while an account made
+     * before AUTH-20 from the same password bytes (password_hash() hashed them as given) still signs in; a broken device
+     * id is not stored; tokens, OAuth states and MFA ids and codes get their wrong-value answers. Last, no table holds
+     * any text that is not valid UTF-8. Why: AUTH-20. 2026-12-18, Claude Code session c4cf3358.
+     * Touches: the in-memory database.
+     */
+    // AUTH-20
+    private function testBrokenTextNeverHashedOrStored(): void {
+        $this->resetDB();
+        $db = Database::get();
+        $bad = "\xff";
+        $good = 'StrongPassword123456';
+        $email = 'u20@example.com';
+        $badEmail = "bad{$bad}@example.com";
+        $res = AuthSystem::signup($badEmail, $good, 'Name');
+        $this->assertEqual([$res['status_code'], $res['body']['error'] ?? null], [400, 'invalid_email'], 'signup, broken email');
+        $res = AuthSystem::signup($email, $good . $bad, 'Name');
+        $this->assertEqual([$res['status_code'], $res['body']['error'] ?? null, $res['body']['reason'] ?? null],
+            [400, 'password_rejected', 'invalid_characters'], 'signup, broken password');
+        $this->assertEqual((int)$db->query('SELECT COUNT(*) FROM users')->fetchColumn(), 0, 'refused signups store no user');
+        $res = AuthSystem::signup($email, $good, 'Name');
+        $this->assertEqual($res['body']['status'] ?? null, 'pending_verification', 'signup with good text');
+        $code = $this->mailedCode();
+
+        $res = AuthSystem::verify_email($email, str_repeat($bad, 6));
+        $this->assertEqual($res['body']['error'] ?? null, 'code_invalid', 'verify_email, broken code');
+        $res = AuthSystem::verify_email($badEmail, '123456');
+        $this->assertEqual($res['body']['error'] ?? null, 'code_invalid', 'verify_email, broken email');
+        $res = AuthSystem::verify_email($email, $code);
+        $this->assertEqual($res['body']['status'] ?? null, 'verified', 'the right code after one broken try');
+
+        $sent = count($GLOBALS['sent_mail']);
+        for ($i = 1; $i <= 4; $i++) {   // 3 an hour are allowed: a counted email would be refused the 4th time
+            $res = AuthSystem::resend_verification($badEmail);
+            $this->assertEqual([$res['status_code'], $res['body']['status'] ?? null], [202, 'sent'], "resend, broken email, try $i");
+        }
+        $this->assertEqual(count($GLOBALS['sent_mail']), $sent, 'nothing is sent to a broken email');
+
+        $res = AuthSystem::login($badEmail, $good, 'device20', '127.0.0.1');
+        $this->assertEqual([$res['status_code'], $res['body']['error'] ?? null], [401, 'invalid_credentials'], 'login, broken email');
+        $res = AuthSystem::login($email, $good . $bad, 'device20', '127.0.0.1');
+        $this->assertEqual([$res['status_code'], $res['body']['error'] ?? null], [401, 'invalid_credentials'], 'login, broken password');
+        $res = AuthSystem::login($email, $good, 'device' . $bad, '127.0.0.1');
+        $this->assertEqual($res['body']['status'] ?? null, 'authenticated', 'login, broken device id');
+        $this->assertEqual($db->query('SELECT device_id FROM sessions')->fetchColumn(), '', 'the session is stored without the broken device id');
+
+        // An account made before AUTH-20 from the same password bytes still signs in: login compares as it always did.
+        $db->prepare('UPDATE users SET password_hash=? WHERE email=?')
+            ->execute([password_hash($good . $bad, PASSWORD_BCRYPT, ['cost' => 4]), $email]);
+        $res = AuthSystem::login($email, $good . $bad, 'device20', '127.0.0.1');
+        $this->assertEqual($res['body']['status'] ?? null, 'authenticated', 'login, legacy account with a broken password');
+
+        $this->assertEqual(AuthSystem::token_refresh($bad)['body']['error'] ?? null, 'invalid_token', 'token_refresh, broken token');
+        $this->assertEqual(AuthSystem::verify_access_token($bad)['body']['error'] ?? null, 'invalid_token', 'verify_access_token, broken token');
+        $this->assertEqual(AuthSystem::oauth_callback('google', 'code20', $bad)['body']['error'] ?? null, 'invalid_state', 'oauth_callback, broken state');
+        $this->assertEqual(AuthSystem::mfa_challenge($bad, '123456')['body']['error'] ?? null, 'invalid_challenge', 'mfa_challenge, broken id');
+        $db->prepare('UPDATE users SET mfa_enabled=1, mfa_secret=? WHERE email=?')->execute(['JBSWY3DPEHPK3PXP', $email]);
+        $res = AuthSystem::login($email, $good . $bad, 'device20', '127.0.0.1');
+        $this->assertEqual($res['body']['status'] ?? null, 'mfa_required', 'login with MFA on');
+        $res = AuthSystem::mfa_challenge((string)($res['body']['challenge_id'] ?? ''), str_repeat($bad, 6));
+        $this->assertEqual($res['body']['error'] ?? null, 'invalid_code', 'mfa_challenge, broken code');
+
+        $broken = [];
+        foreach (['users', 'sessions', 'audit_log', 'verification_codes', 'auth_attempts', 'oauth_states', 'oauth_accounts'] as $table) {
+            foreach ($db->query("SELECT * FROM $table")->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                foreach ($row as $column => $value) {
+                    if (is_string($value) && !mb_check_encoding($value, 'UTF-8')) $broken[] = "$table.$column";
+                }
+            }
+        }
+        $this->assertEqual($broken, [], 'no table holds text that is not valid UTF-8');
     }
     // AUTH-04
     private function testSignupIPRateLimit(): void {

@@ -289,6 +289,10 @@ class AuthSystem:
         bytes here also keeps bcrypt 5, which raises ValueError past 72 bytes, from crashing login.
         Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac. Changed the same day, Claude Code session f85a20fc:
         it refused such passwords, which locked old accounts out (review of PR 25). Touches nothing."""
+        if self._is_broken_text(password):
+            # AUTH-20 (2026-12-18, Claude Code session f85a20fc): a password that is not valid Unicode is a wrong
+            # password and never reaches bcrypt. No account can hold one: signup always raised on it here.
+            return False
         return bcrypt.checkpw(password.encode('utf-8')[:self.PASSWORD_MAX_BYTES], password_hash.encode('utf-8'))
 
     def _generate_verification_code(self, length: int = 6) -> str:
@@ -311,6 +315,10 @@ class AuthSystem:
 
     def _verify_token(self, token: str, token_type: str = 'access') -> Dict:
         try:
+            if self._is_broken_text(token):
+                # AUTH-20 (2026-12-18, Claude Code session f85a20fc): PyJWT raised UnicodeEncodeError on a lone
+                # surrogate, which no caller caught; now it is an invalid token like any other.
+                raise jwt.InvalidTokenError("token is not valid Unicode")
             payload = jwt.decode(token, self.jwt_secret, algorithms=['HS256'])
             if payload.get('type') != token_type:
                 raise jwt.InvalidTokenError
@@ -361,6 +369,22 @@ class AuthSystem:
         never raises. Why: AUTH-19. 2026-12-18, Claude Code session df5d15ac. Touches nothing."""
         return len(password.encode('utf-8', 'surrogatepass'))
 
+    @staticmethod
+    def _is_broken_text(value: Any) -> bool:
+        """True when value is a str that is not valid Unicode: it holds a lone surrogate (JSON "\\ud800" decodes to
+        one), which UTF-8 cannot encode, so bcrypt, the HMAC, PyJWT and sqlite3 would raise UnicodeEncodeError on it.
+
+        In: any value. Out: True or False; a value that is not a str is not broken text (each flow handles those as
+        before). Why: AUTH-20, the owner's "fix the Python lone surrogate crash": such text is never hashed or
+        stored, and no flow raises on it. 2026-12-18, Claude Code session f85a20fc. Touches nothing."""
+        if not isinstance(value, str):
+            return False
+        try:
+            value.encode('utf-8')
+        except UnicodeEncodeError:
+            return True
+        return False
+
     def _password_rejection(self, password: str, email: str, name: str) -> Optional[str]:
         """The reason a signup password is rejected, or None if it is accepted.
 
@@ -370,7 +394,11 @@ class AuthSystem:
         Why: AUTH-03 as amended 2026-11-10 (NIST SP 800-63B rules in docs/specs/auth_system.md).
         2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches nothing.
         [2026-12-18, Claude Code session df5d15ac] AUTH-19: "too_long" also covers a password of 64 characters or
-        fewer that is over 72 bytes in UTF-8 (PASSWORD_MAX_BYTES), the most bcrypt reads."""
+        fewer that is over 72 bytes in UTF-8 (PASSWORD_MAX_BYTES), the most bcrypt reads.
+        [2026-12-18, Claude Code session f85a20fc] AUTH-20: a password that is not valid Unicode (a lone surrogate)
+        is "invalid_characters", checked before the others: bcrypt raised UnicodeEncodeError on it."""
+        if self._is_broken_text(password):
+            return "invalid_characters"
         if len(password) < 15:
             return "too_short"
         if len(password) > 64:
@@ -401,6 +429,11 @@ class AuthSystem:
             return {"error": "too_many_signups_from_ip"}
         decision_points.append("rate_limit_ip_24h")
         self._log_rate_limit_attempt(ip, ip, 'signup')
+        # AUTH-20 (2026-12-18, Claude Code session f85a20fc): an email that is not valid Unicode cannot be looked up
+        # or stored (sqlite3 raised UnicodeEncodeError on it).
+        if self._is_broken_text(email):
+            self._log_why_chain("signup", decision_points + ["email_valid:failed"])
+            return {"error": "invalid_email"}
         # email_unique
         cursor = self.db.cursor()
         cursor.execute("SELECT id FROM users WHERE email = ?", (email,))
@@ -470,8 +503,10 @@ class AuthSystem:
         this flow is open: they cannot commit any of it early."""
         decision_points = []
         cursor = self.db.cursor()
-        cursor.execute("SELECT id, email_verified_at FROM users WHERE email = ?", (email,))
-        user = cursor.fetchone()
+        # AUTH-20 (2026-12-18, Claude Code session f85a20fc): an email that is not valid Unicode is answered like an
+        # email with no account, before sqlite3 could raise on it.
+        user = None if self._is_broken_text(email) else cursor.execute(
+            "SELECT id, email_verified_at FROM users WHERE email = ?", (email,)).fetchone()
         if not user:
             self._log_why_chain("verify_email", decision_points + ["user_exists:failed"])
             return {"error": "invalid_email"}
@@ -488,7 +523,10 @@ class AuthSystem:
         )
         current = cursor.fetchall()
         live = [row for row in current if (row[2] or 0) < self.email_code_max_attempts]
-        supplied = self._hash_secret(code_or_token if isinstance(code_or_token, str) else "").encode("utf-8")
+        # AUTH-20 (2026-12-18, Claude Code session f85a20fc): a code that is not valid Unicode is never hashed; it
+        # is compared as "", which matches no code, so it is a counted wrong try like any other.
+        usable = isinstance(code_or_token, str) and not self._is_broken_text(code_or_token)
+        supplied = self._hash_secret(code_or_token if usable else "").encode("utf-8")
         if current and not live:
             # Every current code is spent (5 counted tries): code_invalid until a new code is sent; nothing compared.
             self._log_why_chain("verify_email", [*decision_points, "code_valid:failed"])
@@ -551,6 +589,11 @@ class AuthSystem:
         sender (network in production)."""
         if not isinstance(email, str):
             email = ""
+        if self._is_broken_text(email):
+            # AUTH-20 (2026-12-18, Claude Code session f85a20fc): no account can hold an email that is not valid
+            # Unicode, so it gets the unknown-email answer; it is not counted, because counting would store it.
+            self._log_why_chain("resend_verification", ["email_valid:failed"])
+            return {"status": "sent"}
         now = self._now()
         cursor = self.db.cursor()
         cursor.execute(
@@ -600,6 +643,11 @@ class AuthSystem:
         as bcrypt always did, so an account stored under bcrypt's old silent cut still signs in; a longer password
         used to raise ValueError in bcrypt 5 and crash login."""
         decision_points = []
+        # AUTH-20 (2026-12-18, Claude Code session f85a20fc): an email that is not valid Unicode can match no account
+        # and cannot be stored, so it is invalid_credentials before the rate limit, which would store it.
+        if self._is_broken_text(email):
+            self._log_why_chain("login", decision_points + ["email_valid:failed"])
+            return {"error": "invalid_credentials"}
         # rate_limit (5 failed per 15min per ip/user)
         if self._is_rate_limited(ip, email, 'login'):
             self._log_why_chain("login", decision_points + ["rate_limit:failed"])
@@ -649,6 +697,8 @@ class AuthSystem:
         # We'll not log this attempt as failed since we passed
         # Create session
         access_token = self._generate_token(user_id, tier, 'access')
+        if self._is_broken_text(device_id):
+            device_id = None   # AUTH-20 (2026-12-18, Claude Code session f85a20fc): stored without one; sqlite3 raised
         session_id, refresh_token = self._create_session(cursor, user_id, ip, device_id)
         self.db.commit()
         self._log_why_chain("login", decision_points)
@@ -688,7 +738,7 @@ class AuthSystem:
         pass). In: provider, the state from the callback. Out: bool. Why: auth spec "Secrets at rest" (Phase B.2,
         2026-11-10). 2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP. Touches: SQLite (oauth_states).
         [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] spec d270fa3: keyed HMAC for stored secrets: each stored or compared secret is now HMAC-SHA256 under AUTH_SECRET_KEY (was a plain SHA-256)."""
-        if not isinstance(state, str) or not state:
+        if not isinstance(state, str) or not state or self._is_broken_text(state):   # AUTH-20: never hashed
             return False
         supplied = self._hash_secret(state)
         cursor = self.db.cursor()
@@ -830,7 +880,10 @@ class AuthSystem:
             return {"error": "challenge_expired"}
         decision_points.append("challenge_valid")
         # Bytes, not str: compare_digest raises TypeError on non-ASCII text such as full-width digits (from review).
-        if not hmac.compare_digest(self._hash_secret(str(code)).encode("ascii"), str(stored_code).encode("utf-8")):
+        # AUTH-20 (2026-12-18, Claude Code session f85a20fc): a code that is not valid Unicode is never hashed; it is
+        # compared as "", which matches no code.
+        supplied_code = "" if self._is_broken_text(code) else str(code)
+        if not hmac.compare_digest(self._hash_secret(supplied_code).encode("ascii"), str(stored_code).encode("utf-8")):
             # Each wrong code counts; after mfa_max_attempts the challenge is gone and the user signs in again, so a
             # six digit code cannot be guessed (2026-11-08, session f3daac6e, from review).
             cursor.execute("UPDATE verification_codes SET attempts = attempts + 1 WHERE id = ?", (challenge_id,))
@@ -876,7 +929,10 @@ class AuthSystem:
         [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] spec d270fa3: keyed HMAC for stored secrets: each stored or compared secret is now HMAC-SHA256 under AUTH_SECRET_KEY (was a plain SHA-256)."""
         decision_points = []
         cursor = self.db.cursor()
-        supplied = self._hash_secret(refresh_token if isinstance(refresh_token, str) else "")
+        # AUTH-20 (2026-12-18, Claude Code session f85a20fc): a token that is not valid Unicode is never hashed; it is
+        # looked up as "", which matches no session, so it is invalid_token.
+        usable = isinstance(refresh_token, str) and not self._is_broken_text(refresh_token)
+        supplied = self._hash_secret(refresh_token if usable else "")
         cursor.execute(
             """SELECT s.user_id, s.expires_at, u.status, u.tier, s.refresh_token_hash
                FROM sessions s

@@ -312,6 +312,13 @@ public class AuthSystem {
             }
             recordAttempt(signupAttempts, ip, Duration.ofHours(24));
 
+            // AUTH-20 (2026-12-18, Claude Code session c4cf3358): an email that is not valid Unicode is never looked up
+            // or stored.
+            if (isBrokenText(email)) {
+                decisions.add("email_valid:failed");
+                return error("invalid_email", "The email is not valid text");
+            }
+
             // Email unique
             if (userExists(email)) {
                 decisions.add("email_unique");
@@ -352,13 +359,17 @@ public class AuthSystem {
     public static Map<String, Object> verifyEmail(String email, String code) {
         List<String> decisions = new ArrayList<>();
         try {
-            Long userId = getUserIdByEmail(email);
+            // AUTH-20 (2026-12-18, Claude Code session c4cf3358): no account can hold an email that is not valid Unicode,
+            // so it gets the answer for an email with no account, without a lookup.
+            Long userId = isBrokenText(email) ? null : getUserIdByEmail(email);
             if (userId == null) return error("invalid_email", "Email not found");
             decisions.add("user_exists");
 
             // AUTH-06 (2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP): an expired code is "code_expired", not
             // "code_invalid" as before; the expired row is deleted so it can never be used.
-            VerificationCode any = getVerificationCodeIgnoringExpiry(userId, code, "email");
+            // AUTH-20 (2026-12-18, Claude Code session c4cf3358): a code that is not valid Unicode is never hashed; it
+            // matches no code, so it is a counted wrong try like any other.
+            VerificationCode any = isBrokenText(code) ? null : getVerificationCodeIgnoringExpiry(userId, code, "email");
             if (any != null && now().isAfter(any.expiresAt)) {
                 deleteVerificationCode(any.id);
                 decisions.add("code_valid");
@@ -404,6 +415,12 @@ public class AuthSystem {
      * Touches: database (users read, verification_codes, audit_log), memory (the limiter), the EmailSender.
      */
     public static Map<String, Object> resendVerification(String email) {
+        // AUTH-20 (2026-12-18, Claude Code session c4cf3358): no account can hold an email that is not valid Unicode, so
+        // it gets the unknown-email answer and sends nothing; it is not counted, since counting would keep it in memory.
+        if (isBrokenText(email)) {
+            logWhy("resend_verification", List.of("email_valid:failed"));
+            return success(Map.of("status", "sent"));
+        }
         String key = email == null ? "" : email;
         if (!takeResend(key)) {
             logWhy("resend_verification", List.of("rate_limit_email_1h:failed"));
@@ -442,6 +459,15 @@ public class AuthSystem {
     public static Map<String, Object> login(String email, String password, String deviceId, String ip) {
         List<String> decisions = new ArrayList<>();
         try {
+            // AUTH-20 (2026-12-18, Claude Code session c4cf3358): an email that is not valid Unicode can match no account:
+            // invalid_credentials, not counted. A password that is not valid Unicode is compared as before: jBCrypt hashed
+            // its unpaired surrogate as "?", so an account made before AUTH-20 may hold one and must still sign in.
+            // A device id that is not valid Unicode is not stored: the session is stored without one.
+            if (isBrokenText(email)) {
+                decisions.add("email_valid:failed");
+                return error("invalid_credentials", "Invalid credentials");
+            }
+            if (isBrokenText(deviceId)) deviceId = null;
             Long userId = getUserIdByEmail(email);
             if (userId == null) {
                 decisions.add("user_exists");
@@ -570,7 +596,8 @@ public class AuthSystem {
             if (client == null) {
                 return error("unknown_provider", "OAuth provider not configured");
             }
-            if (!consumeOAuthState(provider, state)) {
+            // AUTH-20 (2026-12-18, Claude Code session c4cf3358): a state that is not valid Unicode is never hashed.
+            if (isBrokenText(state) || !consumeOAuthState(provider, state)) {
                 decisions.add("state_valid");
                 logWhy("oauth_callback", decisions);
                 return error("invalid_state", "State invalid, expired or already used");
@@ -620,7 +647,10 @@ public class AuthSystem {
     public static Map<String, Object> mfaChallenge(String challengeId, String code) {
         List<String> decisions = new ArrayList<>();
         try {
-            VerificationCode vc = challengeId == null ? null : getVerificationCodeByCode(challengeId, "mfa");
+            // AUTH-20 (2026-12-18, Claude Code session c4cf3358): an id or code that is not valid Unicode is never hashed or
+            // compared; it matches nothing, so it is invalid_code.
+            VerificationCode vc = challengeId == null || isBrokenText(challengeId) ? null
+                    : getVerificationCodeByCode(challengeId, "mfa");
             if (vc == null) {
                 decisions.add("challenge_valid");
                 return error("invalid_code", "Challenge not found or expired");
@@ -634,7 +664,7 @@ public class AuthSystem {
                 return error("invalid_code", "MFA not enabled");
             }
 
-            if (!verifyTotp(secret, code)) {
+            if (isBrokenText(code) || !verifyTotp(secret, code)) {
                 decisions.add("code_correct");
                 return error("invalid_code", "Invalid MFA code");
             }
@@ -654,7 +684,9 @@ public class AuthSystem {
     public static Map<String, Object> tokenRefresh(String refreshToken) {
         List<String> decisions = new ArrayList<>();
         try {
-            Session session = (refreshToken == null || refreshToken.isEmpty()) ? null : getSessionByRefreshToken(refreshToken);
+            // AUTH-20 (2026-12-18, Claude Code session c4cf3358): a token that is not valid Unicode is never hashed.
+            Session session = (refreshToken == null || refreshToken.isEmpty() || isBrokenText(refreshToken)) ? null
+                    : getSessionByRefreshToken(refreshToken);
             if (session == null) {
                 decisions.add("token_valid");
                 return error("invalid_token", "Refresh token invalid");
@@ -696,6 +728,10 @@ public class AuthSystem {
     public static Map<String, Object> verifyAccessToken(String token) {
         List<String> decisions = new ArrayList<>();
         try {
+            if (isBrokenText(token)) {   // AUTH-20 (2026-12-18, Claude Code session c4cf3358): never decoded
+                decisions.add("signature_valid");
+                return error("invalid_token", "Invalid token signature");
+            }
             // java-jwt checks the signature before the expiry, so only a genuine token can report that it expired.
             DecodedJWT jwt = JWT.require(jwtAlg).build().verify(token);
             decisions.add("signature_valid");
@@ -1099,6 +1135,27 @@ public class AuthSystem {
     static final int PASSWORD_MAX_BYTES = 72;
 
     /**
+     * True when s is text that is not valid Unicode: it holds a surrogate without its partner (the JSON escape for
+     * U+D800 decodes to one). Java strings can hold such text, and getBytes(UTF_8) silently turns it into "?", so it
+     * would be hashed and stored as something else. Such text is never hashed or stored, and each flow answers it as it
+     * answers a wrong value. In: s, or null (false). Out: true or false. Why: AUTH-20, the owner's "text that is not
+     * valid Unicode is never stored and never crashes a flow". Added 2026-12-18, Claude Code session c4cf3358.
+     * Touches nothing.
+     */
+    static boolean isBrokenText(String s) {
+        if (s == null) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isHighSurrogate(c) && i + 1 < s.length() && Character.isLowSurrogate(s.charAt(i + 1))) {
+                i++;   // a whole pair: one character outside the Basic Multilingual Plane, such as an emoji
+            } else if (Character.isSurrogate(c)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * NIST SP 800-63B-4 password check. In: password, the user's email and name. Out: null when accepted, else the
      * reason "too_short" (< 15 characters), "too_long" (> 64) or "blocklisted" (common value, the user's email or name,
      * or the service name), checked IN THAT ORDER, first failure wins ("password123" is too_short).
@@ -1109,10 +1166,14 @@ public class AuthSystem {
      * is no longer refused for holding a control character.
      * Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19): "too_long" also covers a password of 64 characters or
      * fewer that is over PASSWORD_MAX_BYTES (72) bytes in UTF-8, the most bcrypt reads.
+     * Changed 2026-12-18, Claude Code session c4cf3358 (AUTH-20): a password that is not valid Unicode (isBrokenText) is
+     * "invalid_characters", checked before the others: an unpaired surrogate counts 1 byte in Java ("?") but 3 in other
+     * languages, so a length check first would answer differently near 72 bytes. Printable text is still never refused.
      * Touches: nothing.
      */
     private static String passwordStrengthCheck(String password, String email, String name) {
         if (password == null) return "too_short";
+        if (isBrokenText(password)) return "invalid_characters";
         int length = password.codePointCount(0, password.length());
         if (length < 15) return "too_short";
         if (length > 64) return "too_long";
