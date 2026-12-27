@@ -239,9 +239,13 @@ async function hashPassword(pw) {
  * account made before that rule can hold one, stored under bcryptjs's silent cut; refusing it here would lock that
  * account out, and the library has no way to redeem a reset. Changed 2026-12-18, Claude Code session df5d15ac
  * (AUTH-19); changed the same day, Claude Code session f85a20fc: it refused such passwords, which locked old accounts
- * out (review of PR 25). Touches nothing.
+ * out (review of PR 25). Changed 2026-12-27, Claude Code session 049c3b5d: a password that is not valid Unicode is a
+ * wrong password and never reaches bcryptjs. The version used here (2.4.3) never ends on a lone surrogate: it fills
+ * memory until it throws, so one sign-in could stop the server. It fails the same way when hashing, so no account can
+ * hold such a password and nobody is locked out. Touches nothing.
  */
 async function verifyPassword(pw, hash) {
+  if (isBrokenText(pw)) return false;
   return bcrypt.compare(pw, hash);
 }
 
@@ -535,9 +539,8 @@ async function resend_verification(email) {
  */
 async function login(email, password, device_id, ip) {
   // AUTH-20 (2026-12-18, Claude Code session c4cf3358): an email that is not valid Unicode can match no account: 401
-  // invalid_credentials, not counted. A password that is not valid Unicode is compared as before: bcryptjs hashed it
-  // its own way, so an account made before AUTH-20 may hold one and must still sign in. A broken device id is not
-  // stored (createSession).
+  // invalid_credentials, not counted. A password that is not valid Unicode is a wrong password (verifyPassword says why
+  // it never reaches bcryptjs). A broken device id is not stored (createSession).
   if (isBrokenText(email)) return fail(401, 'invalid_credentials', 'Invalid credentials');
   const db = await dbPromise;
   const user = await db.get(`SELECT * FROM users WHERE email = ?`, email);

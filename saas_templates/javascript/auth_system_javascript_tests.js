@@ -134,8 +134,8 @@ describe('Auth System Tests', () => {
   // one) is never hashed or stored, and no flow throws on it: signup answers invalid_email or password_rejected /
   // invalid_characters and stores nothing; verify_email answers code_invalid for such an email and counts such a code
   // as a wrong try; resend answers sent, sends nothing and counts nothing; login answers invalid_credentials for such
-  // an email or password, while an account made before AUTH-20 from the same password (bcryptjs hashed it its own way)
-  // still signs in; a broken device id is not stored; tokens, OAuth states and MFA ids and codes get their wrong-value
+  // an email or password, wherever the broken character stands, and the password never reaches bcryptjs, which would run
+  // until it throws (2026-12-27, Claude Code session 049c3b5d); a broken device id is not stored; tokens, OAuth states and MFA ids and codes get their wrong-value
   // answers. Node turns such text into U+FFFD when it stores it, so before the fix signup stored a changed email.
   test('broken text is never hashed or stored and never throws', async () => {
     const db = await dbPromise;
@@ -166,16 +166,16 @@ describe('Auth System Tests', () => {
     expect(ok.status).toBe('authenticated');
     expect((await db.get('SELECT device_id FROM sessions WHERE id = ?', [ok.session_id])).device_id).toBeNull();
 
-    // An account made before AUTH-20 from the same password still signs in: login compares as it always did.
-    await db.run('UPDATE users SET password_hash = ? WHERE email = ?', [require('bcryptjs').hashSync(good + lone, 4), email]);
-    expect((await login(email, good + lone, device, ip20)).status).toBe('authenticated');
+    for (const broken of [lone + good, `Strong${lone}Password123456`, good + '\udc00']) {
+      expect((await login(email, broken, device, ip20)).error).toBe('invalid_credentials');
+    }
 
     expect((await token_refresh(lone)).error).toBe('invalid_token');
     expect((await verify_access_token(lone)).error).toBe('invalid_token');
     expect((await oauth_callback('google', 'code20', lone, ip20, device)).error).toBe('invalid_state');
     expect((await mfa_challenge(lone, '123456', ip20, device)).error).toBe('invalid_code');
     await db.run(`UPDATE users SET mfa_secret = ?, mfa_enabled = 1 WHERE email = ?`, speakeasy.generateSecret().base32, email);
-    const challenge = await login(email, good + lone, device, ip20);
+    const challenge = await login(email, good, device, ip20);
     expect(challenge.status).toBe('mfa_required');
     expect((await mfa_challenge(challenge.challenge_id, lone.repeat(6), ip20, device)).error).toBe('invalid_code');
   });
