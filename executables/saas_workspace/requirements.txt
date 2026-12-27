@@ -1,0 +1,8 @@
+# The ten systems' own imports (the same packages tools/run_suites.py installs for the Python suites).
+bcrypt
+PyJWT
+pyotp
+SQLAlchemy>=2.0,<2.1
+stripe        # imported by billing_subscriptions; this executable never calls Stripe (payments are simulated)
+boto3         # imported by data_export_compliance; exports are written to a local folder instead
+pytest

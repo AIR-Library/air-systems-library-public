@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Team workspace</title>
+<!-- Page shell: WEB-FRAMEWORK (AIR prebuild prebuild:web:framework:v1, used once as BP-SAAS step 2 asks).
+     Every value is put on the page with textContent, never as HTML. 2026-12-18, Claude Code session 6ba3ce59.
+     Review fixes (PR 24): see the script's first comment. 2026-12-18, Claude Code session 87be2f80. -->
+<style>
+.fw-site{--fw-ink:#112f2e;--fw-paper:#f7f5ec;--fw-accent:#ffca50;--fw-muted:#435b54;--fw-line:#bcc9bc;
+  --fw-limit:74rem;--fw-edge:clamp(1.2rem,5vw,5rem);font:1rem/1.55 system-ui,sans-serif;background:var(--fw-paper);
+  color:var(--fw-ink);overflow-wrap:anywhere}
+.fw-site *,.fw-site *::before,.fw-site *::after{box-sizing:border-box}
+.fw-site :where(h1,h2,h3,p,figure){margin:0}
+.fw-site a{color:inherit;text-underline-offset:.22em}
+.fw-site :focus-visible{outline:3px solid currentColor;outline-offset:4px}
+.fw-skip{position:absolute;top:.75rem;left:.75rem;z-index:2;background:var(--fw-paper);color:var(--fw-ink);
+  padding:.75rem 1rem;transform:translateY(-180%)}
+.fw-skip:focus{transform:none}
+.fw-wrap{inline-size:min(var(--fw-limit),100% - 2 * var(--fw-edge));margin-inline:auto}
+.fw-site .fw-brand{display:inline-flex;align-items:center;gap:.55rem;font-size:1.5rem;letter-spacing:-.055em;
+  font-weight:780;text-decoration:none}
+.fw-nav{display:flex;align-items:center;flex-wrap:wrap;gap:.1rem clamp(.9rem,3vw,2.6rem)}
+.fw-site .fw-nav a{display:inline-flex;align-items:center;min-block-size:2.75rem;font-size:.96rem;font-weight:580;
+  text-decoration:none}
+.fw-site .fw-nav a:hover{text-decoration:underline}
+.fw-header{border-bottom:1px solid var(--fw-line)}
+.fw-bar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem 1rem;padding-block:1.25rem}
+@media (max-width:33rem){.fw-bar{padding-block:1rem .5rem}.fw-bar .fw-nav{inline-size:100%;justify-content:space-between}}
+.fw-site main{flex:1 0 auto;min-inline-size:0}
+.fw-footer{color:var(--fw-paper);background:var(--fw-ink);padding-block:1.7rem}
+body.fw-site{min-block-size:100vh;min-block-size:100dvh;margin:0;display:flex;flex-direction:column}
+.fw-starter{padding-block:clamp(1.5rem,4vw,3.5rem)}
+.fw-starter h1{font:500 clamp(2.2rem,5vw,4rem)/1.1 Georgia,serif;letter-spacing:-.05em}
+.fw-starter > p{max-inline-size:65ch;margin-top:1rem}
+/* the app's own parts */
+.panel{border:1px solid var(--fw-line);border-radius:.6rem;padding:1rem 1.1rem;margin-top:1.2rem;background:#fffdf6}
+.panel h2{font-size:1.15rem;margin-bottom:.6rem}
+.row{display:flex;flex-wrap:wrap;gap:.6rem;align-items:end}
+label{display:grid;gap:.2rem;font-size:.9rem;font-weight:600}
+input,select,textarea,button{font:inherit;padding:.55rem .7rem;border:1px solid var(--fw-muted);border-radius:.4rem;
+  min-block-size:2.75rem;background:#fff;color:var(--fw-ink)}
+textarea{min-inline-size:min(28rem,100%)}
+button{background:var(--fw-ink);color:var(--fw-paper);font-weight:650;cursor:pointer}
+button.secondary{background:transparent;color:var(--fw-ink)}
+.status{margin-top:.8rem;min-block-size:1.5rem;color:var(--fw-muted)}
+.status.bad{color:#8a1c1c}
+ul.items{list-style:none;padding:0;margin:.4rem 0 0}
+ul.items li{border-top:1px solid var(--fw-line);padding:.5rem 0}
+.tag{display:inline-block;background:var(--fw-accent);border-radius:1rem;padding:0 .55rem;font-size:.8rem;margin-left:.4rem}
+[hidden]{display:none !important}
+.grid{display:grid;gap:1.2rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr))}
+</style>
+</head>
+<body class="fw-site" id="top">
+<a class="fw-skip" href="#main">Skip to content</a>
+<header class="fw-header">
+  <div class="fw-wrap fw-bar">
+    <a class="fw-brand" href="#top"><svg viewBox="0 0 40 40" width="34" height="34" aria-hidden="true" fill="currentColor"><path d="M1 37V19L19 1v18zm18 0V19L37 1v18z"/></svg>Team workspace</a>
+    <nav class="fw-nav" aria-label="Primary">
+      <a href="#account">Account</a>
+      <a href="#spaces">Workspaces</a>
+      <a href="#space">Open workspace</a>
+    </nav>
+  </div>
+</header>
+<main id="main" tabindex="-1">
+  <div class="fw-wrap fw-starter">
+    <h1>Your team's notes, in one paid workspace.</h1>
+    <p>Sign up, make a workspace, invite your team and pick a plan. Payments here are simulated: no money moves.</p>
+
+    <section class="panel" id="account" aria-labelledby="account-h">
+      <h2 id="account-h">Account</h2>
+      <div id="signed-out">
+        <div class="grid">
+          <form id="signup-form" class="row" aria-label="Sign up">
+            <label>Email <input name="email" type="email" autocomplete="email" required></label>
+            <label>Name <input name="name" autocomplete="name" required></label>
+            <label>Password <input name="password" type="password" autocomplete="new-password" minlength="12" required></label>
+            <button>Sign up</button>
+          </form>
+          <form id="verify-form" class="row" aria-label="Confirm your email">
+            <label>Email <input name="email" type="email" required></label>
+            <label>Code from the email <input name="code" inputmode="numeric" required></label>
+            <button>Confirm email</button>
+            <button type="button" class="secondary" id="resend">Send a new code</button>
+          </form>
+          <form id="login-form" class="row" aria-label="Sign in">
+            <label>Email <input name="email" type="email" autocomplete="username" required></label>
+            <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+            <button>Sign in</button>
+          </form>
+        </div>
+      </div>
+      <div id="signed-in" hidden>
+        <p>Signed in as <strong id="me-email"></strong>.</p>
+        <button id="logout" class="secondary" type="button">Sign out</button>
+      </div>
+      <p class="status" id="account-status" role="status"></p>
+    </section>
+
+    <section class="panel" id="spaces" aria-labelledby="spaces-h" hidden>
+      <h2 id="spaces-h">Workspaces</h2>
+      <ul class="items" id="space-list"></ul>
+      <div class="grid">
+        <form id="space-form" class="row" aria-label="New workspace">
+          <label>New workspace <input name="name" maxlength="200" required></label>
+          <button>Create</button>
+        </form>
+        <form id="accept-form" class="row" aria-label="Accept an invitation">
+          <label>Invitation code <input name="token" required></label>
+          <button>Join</button>
+        </form>
+      </div>
+      <p class="status" id="spaces-status" role="status"></p>
+    </section>
+
+    <section class="panel" id="space" aria-labelledby="space-h" hidden>
+      <h2 id="space-h">Workspace</h2>
+      <p id="space-meta"></p>
+      <div class="grid">
+        <div>
+          <h3>Notes</h3>
+          <form id="note-form" aria-label="New note">
+            <label>Title <input name="title" maxlength="200" required></label>
+            <label>Text <textarea name="body" rows="3"></textarea></label>
+            <button>Save note</button>
+          </form>
+          <ul class="items" id="note-list"></ul>
+        </div>
+        <div>
+          <h3>Plan</h3>
+          <p id="plan-now"></p>
+          <form id="plan-form" class="row" aria-label="Choose a plan">
+            <label>Plan <select name="plan" id="plan-select"></select></label>
+            <button>Start plan</button>
+          </form>
+          <div class="row" id="sim-row" hidden>
+            <button type="button" data-outcome="pay">Simulate payment</button>
+            <button type="button" class="secondary" data-outcome="fail_renewal">Simulate failed renewal</button>
+            <button type="button" class="secondary" data-outcome="cancel">Cancel plan</button>
+          </div>
+          <h3>Team</h3>
+          <ul class="items" id="member-list"></ul>
+          <form id="invite-form" class="row" aria-label="Invite a teammate">
+            <label>Email <input name="email" type="email" required></label>
+            <label>Role <select name="role"><option value="member">Reader</option><option value="admin">Editor</option></select></label>
+            <button>Invite</button>
+          </form>
+          <h3>Your data</h3>
+          <div class="row"><button type="button" id="export-json" class="secondary">Export my data (JSON)</button>
+            <a id="export-link" hidden>Download export</a></div>
+          <h3>Audit trail</h3>
+          <ul class="items" id="audit-list"></ul>
+        </div>
+      </div>
+      <p class="status" id="space-status" role="status"></p>
+    </section>
+  </div>
+</main>
+<footer class="fw-footer">
+  <div class="fw-wrap"><small>Built from the AOI Systems Library blueprint BP-SAAS. Payments are simulated.</small></div>
+</footer>
+<script>
+"use strict";
+// Review fixes (PR 24), 2026-12-18, Claude Code session 87be2f80:
+// - gen counts what the page shows: opening a workspace or signing out bumps it, and every answer is dropped when
+//   gen moved on while it was on its way, so a slow answer for workspace A never lands in B (review 4981189530).
+// - subId, the subscription the payment buttons act on, comes with the open workspace's billing, so the buttons
+//   survive a reload and never act on another workspace's plan (review 4981189538).
+// - pending keeps the Idempotency-Key of a write that got no answer; the same write sent again reuses it, so a
+//   retry cannot save twice. Any answer, or a changed payload, starts a new key (review 4981189517).
+const $ = (id) => document.getElementById(id);
+let current = null, gen = 0, meGen = 0, subId = null;
+const pending = {};
+const RETRY = "No answer from the server. Press the button again: the same request is resent, so nothing is saved twice.";
+function newKey() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (x) => x.toString(16).padStart(2, "0")).join("");
+}
+function keyFor(action, body) {
+  const text = JSON.stringify(body || {});
+  const p = pending[action];
+  if (p && p.text === text) return p.key;
+  pending[action] = {key: newKey(), text};
+  return pending[action].key;
+}
+async function api(method, path, body, action) {
+  const headers = {"Content-Type": "application/json"};
+  if (action) headers["Idempotency-Key"] = keyFor(action, body);
+  let r;
+  try {
+    r = await fetch(path, {method, headers, body: method === "GET" ? undefined : JSON.stringify(body || {}),
+                           credentials: "same-origin"});
+  } catch (e) {
+    return {status: 0, data: {error: "no_answer"}};      // the key stays pending: sending again is safe
+  }
+  if (action) delete pending[action];
+  let data = null; try { data = await r.json(); } catch (e) {}
+  return {status: r.status, data: data || {}};
+}
+function say(el, text, bad) { $(el).textContent = text; $(el).classList.toggle("bad", !!bad); }
+function form(id, fn) { $(id).addEventListener("submit", async (e) => { e.preventDefault();
+  await fn(Object.fromEntries(new FormData(e.target)), e.target); }); }
+function item(list, text, tag) { const li = document.createElement("li"); li.textContent = text;
+  if (tag) { const s = document.createElement("span"); s.className = "tag"; s.textContent = tag; li.append(s); }
+  $(list).append(li); }
+const reasons = {plan_required: "This needs a paid plan.", forbidden: "Your role cannot do this.",
+  limit_reached: "Your plan's monthly limit is reached.", workspace_not_found: "Workspace not found.",
+  no_answer: "No answer from the server. Check your connection and try again.",
+  too_many_requests: "Too many requests. Wait a while and try again.",
+  export_failed: "The export failed. Please try again."};
+function why(r) { return reasons[r.data.error] || r.data.error || ("Error " + r.status); }
+function clearSpace() {
+  for (const l of ["note-list", "member-list", "audit-list"]) $(l).replaceChildren();
+  $("export-link").hidden = true; $("sim-row").hidden = true; subId = null;
+}
+
+async function refresh() {
+  const g = ++meGen;
+  const r = await api("GET", "/api/me");
+  if (g !== meGen) return;                       // a newer refresh already ran
+  const inside = r.status === 200;
+  $("signed-out").hidden = inside; $("signed-in").hidden = !inside; $("spaces").hidden = !inside;
+  if (!inside) { gen++; current = null; clearSpace(); say("space-status", ""); $("space").hidden = true; return; }
+  $("me-email").textContent = r.data.user.email;
+  $("space-list").replaceChildren();
+  for (const w of r.data.workspaces) {
+    const li = document.createElement("li"); const b = document.createElement("button");
+    b.type = "button"; b.className = "secondary"; b.textContent = w.name + " (" + w.role_label + ")";
+    b.addEventListener("click", () => openSpace(w.id)); li.append(b); $("space-list").append(li);
+  }
+}
+async function openSpace(id) {
+  const g = ++gen;                               // answers for an earlier load are dropped from here on
+  if (id !== current) say("space-status", "");
+  current = id; clearSpace(); $("space").hidden = false;
+  const v = await api("GET", `/api/workspaces/${id}`);
+  if (g !== gen) return;
+  if (v.status !== 200) { say("space-status", why(v), true); return; }
+  $("space-h").textContent = v.data.name;
+  $("space-meta").textContent = `Your role: ${v.data.role_label}. Plan: ${v.data.plan || "none"}.`;
+  const n = await api("GET", `/api/workspaces/${id}/notes`);
+  if (g !== gen) return;
+  for (const x of (n.data.notes || [])) item("note-list", x.title + " - " + x.body);
+  const m = await api("GET", `/api/workspaces/${id}/members`);
+  if (g !== gen) return;
+  for (const x of (m.data.members || [])) item("member-list", x.email, x.role_label);
+  const b = await api("GET", `/api/workspaces/${id}/billing`);
+  if (g !== gen) return;
+  $("plan-select").replaceChildren();
+  for (const p of (b.data.plans || [])) { const o = document.createElement("option"); o.value = p.plan;
+    o.textContent = `${p.label}: ${p.monthly_note_writes < 0 ? "unlimited" : p.monthly_note_writes} notes a month`;
+    $("plan-select").append(o); }
+  $("plan-now").textContent = `Current plan: ${b.data.plan || "none"} (${b.data.subscription_status || "no subscription"}).`;
+  const manage = b.data.manage;                  // only for someone who may manage billing
+  subId = manage && manage.simulator && manage.subscription_id ? manage.subscription_id : null;
+  $("sim-row").hidden = !subId;
+  const a = await api("GET", `/api/workspaces/${id}/audit`);
+  if (g !== gen) return;
+  if (a.status === 200) for (const e of a.data.events) item("audit-list", e.action, (e.new_value && e.new_value.result) || "");
+  else item("audit-list", why(a));
+  location.hash = "#space";
+}
+form("signup-form", async (d) => { const r = await api("POST", "/api/signup", d);
+  say("account-status", r.status === 201 ? "Check your email for the code (in dev mode it is printed by the server)." : why(r), r.status !== 201); });
+form("verify-form", async (d) => { const r = await api("POST", "/api/verify", d);
+  say("account-status", r.status === 200 ? "Email confirmed. Sign in." : why(r), r.status !== 200); });
+$("resend").addEventListener("click", async () => {
+  const email = $("verify-form").elements.namedItem("email").value;
+  if (!email) { say("account-status", "Type your email first.", true); return; }
+  const r = await api("POST", "/api/verify/resend", {email});
+  say("account-status", r.status === 202 ? "If that account is waiting for a code, a new one is on its way (in dev mode the server prints it)." : why(r), r.status !== 202); });
+form("login-form", async (d) => { const r = await api("POST", "/api/login", d);
+  say("account-status", r.status === 200 ? "" : why(r), r.status !== 200); refresh(); });
+$("logout").addEventListener("click", async () => { await api("POST", "/api/logout"); refresh(); });
+form("space-form", async (d) => { const r = await api("POST", "/api/workspaces", d);
+  say("spaces-status", r.status === 201 ? "Workspace created." : why(r), r.status !== 201); refresh(); });
+form("accept-form", async (d) => { const r = await api("POST", "/api/invitations/accept", d);
+  say("spaces-status", r.status === 200 ? "You joined the workspace." : why(r), r.status !== 200); refresh(); });
+form("note-form", async (d, f) => { const g = gen, id = current;
+  const r = await api("POST", `/api/workspaces/${id}/notes`, d, "note:" + id);
+  if (g !== gen) return;
+  if (r.status === 201) { f.reset(); say("space-status", "Saved."); openSpace(id); }
+  else say("space-status", r.status === 0 ? RETRY : why(r), true); });
+form("invite-form", async (d) => { const g = gen, id = current;
+  const r = await api("POST", `/api/workspaces/${id}/members/invite`, d);
+  if (g !== gen) return;
+  say("space-status", r.status === 201 ? "Invitation sent." : why(r), r.status !== 201); });
+form("plan-form", async (d) => { const g = gen, id = current;
+  const r = await api("POST", `/api/workspaces/${id}/billing/start`, d, "plan:" + id);
+  if (g !== gen) return;
+  if (r.status === 201) { say("space-status", "Plan started. It is unpaid until the payment goes through."); openSpace(id); }
+  else say("space-status", r.status === 0 ? RETRY : why(r), true); });
+for (const b of document.querySelectorAll("#sim-row button")) b.addEventListener("click", async () => {
+  const g = gen, id = current, sub = subId;
+  if (!sub) return;
+  const r = await api("POST", `/api/workspaces/${id}/billing/simulate`, {subscription_id: sub, outcome: b.dataset.outcome});
+  if (g !== gen) return;
+  say("space-status", r.status === 200 ? "Payment event: " + r.data.result : why(r), r.status !== 200); openSpace(id); });
+$("export-json").addEventListener("click", async () => { const g = gen, id = current;
+  const r = await api("POST", `/api/workspaces/${id}/export`, {format: "json"});
+  if (g !== gen) return;                         // a link for another workspace is never shown here
+  const ok = r.status === 200 && !!r.data.download;
+  if (ok) { const a = $("export-link"); a.href = r.data.download; a.hidden = false; }
+  say("space-status", ok ? "Your export is ready." : why(r), !ok); });
+refresh();
+</script>
+</body>
+</html>

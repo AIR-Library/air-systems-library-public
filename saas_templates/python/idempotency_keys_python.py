@@ -35,7 +35,10 @@ def _valid_key(key: str) -> bool:
 
 @dataclass
 class IdempotencyOptions:
-    clock: Callable[[], int] = field(default_factory=lambda: int(time.time()))
+    # [2026-12-18, Claude Code session 6ba3ce59] The default was the number int(time.time()) instead of a clock, so
+    # IdempotencyService(store) with default options failed at its first request ("'int' object is not callable");
+    # the tests always passed a clock. Found by wiring this system into executables/saas_workspace.
+    clock: Callable[[], int] = field(default_factory=lambda: lambda: int(time.time()))
     ttl_seconds: int = DEFAULT_TTL_SECONDS
     required_methods: tuple = ("POST", "PATCH")
 
