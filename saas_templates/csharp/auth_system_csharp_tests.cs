@@ -150,6 +150,72 @@ namespace AuthSystemTests
             Assert.Equal("invalid_credentials", ((dynamic)other).error);
         }
 
+        // AUTH-20
+        /// <summary>
+        /// Text that is not valid Unicode (an unpaired surrogate, which the JSON escape for U+D800 decodes to) is never
+        /// hashed or stored, and no flow throws on it. BCrypt.Net throws on it (first assertions), so before the fix a
+        /// broken password crashed signup and login, and no account can hold one: login refuses it without bcrypt.
+        /// Signup answers invalid_email or password_rejected / invalid_characters and stores nothing; verify_email answers
+        /// invalid_request for such an email and counts such a code as a wrong try; resend answers "sent", sends nothing
+        /// and counts nothing; login answers invalid_credentials for such an email or password; a broken device id is not
+        /// stored; tokens, OAuth states and MFA ids and codes get their wrong-value answers. In: none. Out: assertions.
+        /// Why: AUTH-20. 2026-12-18, Claude Code session c4cf3358. Touches: the in-memory database and cache.
+        /// </summary>
+        [Fact]
+        public async Task BrokenText_NeverHashedOrStored_NeverThrows()
+        {
+            const string lone = "\ud800";
+            const string good = "ThisIsAVeryLongPassword123!";
+            const string email = "u20@example.com";
+            var badEmail = "bad" + lone + "@example.com";
+            Assert.ThrowsAny<System.Text.EncoderFallbackException>(() => BCrypt.Net.BCrypt.HashPassword(good + lone));
+            Assert.ThrowsAny<System.Text.EncoderFallbackException>(
+                () => BCrypt.Net.BCrypt.Verify(good + lone, BCrypt.Net.BCrypt.HashPassword(good)));
+            var sent = new List<(string Email, string Code)>();
+            _emailSenderMock.Setup(es => es.SendVerificationEmailAsync(It.IsAny<string>(), It.IsAny<string>()))
+                .Callback<string, string>((e, c) => sent.Add((e, c)))
+                .Returns(Task.CompletedTask);
+
+            Assert.Equal("invalid_email", ((dynamic)await CreateService().SignupAsync(badEmail, good, "Name", "203.0.113.20")).error);
+            var refused = await CreateService().SignupAsync(email, good + lone, "Name", "203.0.113.20");
+            Assert.Equal("password_rejected", ((dynamic)refused).error);
+            Assert.Equal("invalid_characters", ((dynamic)refused).reason);
+            using (var check = CreateDb())
+                Assert.False(await check.Users.AnyAsync(), "refused signups store no user");
+            Assert.Equal("pending_verification", ((dynamic)await CreateService().SignupAsync(email, good, "Name", "203.0.113.20")).status);
+
+            Assert.Equal("code_invalid", ((dynamic)await CreateService().VerifyEmailAsync(email, new string('\ud800', 6))).error);
+            Assert.Equal("invalid_request", ((dynamic)await CreateService().VerifyEmailAsync(badEmail, "123456")).error);
+            Assert.Equal("verified", ((dynamic)await CreateService().VerifyEmailAsync(email, sent.Last().Code)).status);
+
+            var before = sent.Count;
+            for (var i = 0; i < 4; i++)   // 3 an hour are allowed: a counted email would be refused the 4th time
+                Assert.Equal("sent", ((dynamic)await CreateService().ResendVerificationAsync(badEmail)).status);
+            Assert.Equal(before, sent.Count);
+
+            Assert.Equal("invalid_credentials", ((dynamic)await CreateService().LoginAsync(badEmail, good, "device20", "127.0.0.1")).error);
+            Assert.Equal("invalid_credentials", ((dynamic)await CreateService().LoginAsync(email, good + lone, "device20", "127.0.0.1")).error);
+            Assert.Equal("authenticated", ((dynamic)await CreateService().LoginAsync(email, good, "device" + lone, "127.0.0.1")).status);
+            using (var check = CreateDb())
+                Assert.Equal(string.Empty, (await check.Sessions.SingleAsync()).DeviceId);
+
+            Assert.Equal("invalid_token", ((dynamic)await CreateService().TokenRefreshAsync(lone)).error);
+            Assert.Equal("invalid_token", ((dynamic)await CreateService().VerifyAccessTokenAsync(lone)).error);
+            Assert.Equal("invalid_state", ((dynamic)await CreateService().OAuthCallbackAsync("google", "code", lone)).error);
+            Assert.Equal("invalid_challenge", ((dynamic)await CreateService().MfaChallengeAsync(lone, "123456")).error);
+            using (var db = CreateDb())
+            {
+                var user = await db.Users.SingleAsync(u => u.Email == email);
+                user.MfaEnabled = true;
+                user.MfaSecret = "JBSWY3DPEHPK3PXP";
+                await db.SaveChangesAsync();
+            }
+            var challenge = await CreateService().LoginAsync(email, good, "device20", "127.0.0.1");
+            Assert.Equal("mfa_required", ((dynamic)challenge).status);
+            string challengeId = ((dynamic)challenge).challenge_id;
+            Assert.Equal("invalid_code", ((dynamic)await CreateService().MfaChallengeAsync(challengeId, new string('\ud800', 6))).error);
+        }
+
         // AUTH-04
         [Fact]
         public async Task Signup_IPRateLimit_Exceeded_ReturnsError()

@@ -146,6 +146,43 @@ def test_password_over_72_bytes_refused_at_signup_and_cut_to_72_bytes_at_login(a
     result = auth_system.login('other@example.com', too_long, 'device123', '192.168.1.1')
     assert result == {'error': 'invalid_credentials'}
 
+# AUTH-20
+def test_broken_text_is_never_hashed_or_stored_and_never_raises(auth_system):
+    """Text that is not valid Unicode (a lone surrogate; JSON "\\ud800" decodes to one) is never hashed or stored, and
+    no flow raises on it: signup answers invalid_email or password_rejected / invalid_characters and stores nothing;
+    login answers invalid_credentials; a broken device_id is not stored; codes and tokens get their wrong-code
+    answers. Before the fix each of these raised UnicodeEncodeError (bcrypt, the HMAC, PyJWT or sqlite3).
+    In: the fixture. Out: assertions. Why: AUTH-20, the owner's "fix the Python lone surrogate crash".
+    2026-12-18, Claude Code session f85a20fc. Touches: the fixture's in-memory SQLite database."""
+    lone = '\ud800'
+    good = 'a' * 16
+    bad_email = 'bad' + lone + '@example.com'
+    cursor = auth_system.db.cursor()
+    assert auth_system.signup(bad_email, good, 'Test User', '127.0.0.1') == {'error': 'invalid_email'}
+    assert auth_system.signup('test@example.com', good + lone, 'Test User', '127.0.0.1') == \
+        {'error': 'password_rejected', 'reason': 'invalid_characters'}
+    assert cursor.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+    auth_system.signup('test@example.com', good, 'Test User', '127.0.0.1')
+    assert auth_system.verify_email('test@example.com', lone * 6).get('error') == 'code_invalid'
+    assert auth_system.verify_email(bad_email, '123456').get('error') == 'invalid_email'
+    assert auth_system.verify_email('test@example.com', _sent_code(auth_system, 'test@example.com'))['status'] == 'verified'
+    sent = len(auth_system.sent_codes)
+    assert auth_system.resend_verification(bad_email) == {'status': 'sent'}
+    assert len(auth_system.sent_codes) == sent
+    assert auth_system.login(bad_email, good, 'device123', '192.168.1.1') == {'error': 'invalid_credentials'}
+    assert auth_system.login('test@example.com', good + lone, 'device123', '192.168.1.1') == {'error': 'invalid_credentials'}
+    result = auth_system.login('test@example.com', good, 'device' + lone, '192.168.1.1')
+    assert result['status'] == 'authenticated'
+    assert cursor.execute("SELECT device_id FROM sessions").fetchone()[0] is None
+    assert auth_system.token_refresh(lone).get('error') == 'invalid_token'
+    assert auth_system.verify_access_token(lone).get('error') == 'invalid_token'
+    assert auth_system.oauth_callback('google', 'code', lone).get('error') == 'invalid_state'
+    cursor.execute("UPDATE users SET mfa_secret = ?, mfa_enabled = 1 WHERE id = ?",
+                   (pyotp.random_base32(), result['user']['id']))
+    auth_system.db.commit()
+    challenge = auth_system.login('test@example.com', good, 'device123', '192.168.1.1')
+    assert auth_system.mfa_challenge(challenge['challenge_id'], lone * 6).get('error') == 'invalid_code'
+
 # AUTH-03
 # [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] Changed for the amended AUTH-03: checks run too_short, too_long,
 # blocklisted and the first failure wins, so the old short blocklisted passwords ("password", "SaasAuth") are

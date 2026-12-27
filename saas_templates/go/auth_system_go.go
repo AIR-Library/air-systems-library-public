@@ -161,6 +161,14 @@ func passwordRejected(reason string) jsonResponse {
 	return resp
 }
 
+// isBrokenText reports whether s is text that is not valid UTF-8. A Go string can hold any bytes: encoding/json
+// replaces bad ones with U+FFFD, but form values and other callers pass them through. Such text is never hashed or
+// stored, and each flow answers it as it answers a wrong value. In: s. Out: true or false. Why: AUTH-20,
+// 2026-12-18, Claude Code session f85a20fc. Touches nothing.
+func isBrokenText(s string) bool {
+	return !utf8.ValidString(s)
+}
+
 // ---------- Logging ----------
 func whyChain(flow string, decisionPoints []string) {
 	log.Printf("why_chain flow=%s decisions=%v", flow, decisionPoints)
@@ -250,7 +258,12 @@ func isBlocklisted(pw, email, name string) bool {
 // "contains", so an empty name rejected every password.
 // Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19): too_long also covers a password of 64
 // characters or fewer that is over passwordMaxBytes (72) bytes, the most bcrypt reads.
+// Changed 2026-12-18, Claude Code session f85a20fc (AUTH-20): a password that is not valid UTF-8 is invalid_characters,
+// checked before the others, so it is never hashed or stored.
 func validatePassword(pw, email, name string) string {
+	if isBrokenText(pw) {
+		return "invalid_characters"
+	}
 	n := utf8.RuneCountInString(pw)
 	if n < passwordMinLength {
 		return "too_short"
@@ -474,6 +487,11 @@ func (a *AuthSystem) Signup(ctx context.Context, email, password, name, ip strin
 		return jsonError("too_many_signups_from_ip", "Rate limit exceeded")
 	}
 	decision = append(decision, "rate_limit_ip_24h")
+	// AUTH-20 (2026-12-18, Claude Code session f85a20fc): an email that is not valid UTF-8 is never looked up or stored.
+	if isBrokenText(email) {
+		whyChain("signup", append(decision, "email_valid:failed"))
+		return jsonError("invalid_email", "The email is not valid text")
+	}
 
 	var exists int
 	if err := a.db.QueryRowContext(ctx, "SELECT COUNT(1) FROM users WHERE email = ?", email).Scan(&exists); err != nil {
@@ -548,6 +566,11 @@ func (a *AuthSystem) Signup(ctx context.Context, email, password, name, ip strin
 // a conditional write on verification_codes.attempts before the compare; the 6th and later get code_invalid.
 func (a *AuthSystem) VerifyEmail(ctx context.Context, email, code string) jsonResponse {
 	decision := []string{}
+	// AUTH-20 (2026-12-18, Claude Code session f85a20fc): an email that is not valid UTF-8 gets the answer for an email with no account.
+	if isBrokenText(email) {
+		whyChain("verify_email", []string{"code_valid"})
+		return jsonError("code_invalid", "Invalid verification code")
+	}
 	var userID, codeID int64
 	var storedHash, expiresAt string
 	var emailVerifiedAt sql.NullString
@@ -573,7 +596,13 @@ func (a *AuthSystem) VerifyEmail(ctx context.Context, email, code string) jsonRe
 		whyChain("verify_email", []string{"code_valid"})
 		return jsonError("code_invalid", "Invalid verification code")
 	}
-	if !constantTimeEqual(storedHash, a.hashSecret(code)) {
+	// AUTH-20 (2026-12-18, Claude Code session f85a20fc): a code that is not valid UTF-8 is never hashed; it is compared as "", which
+	// matches no code, so it is a counted wrong try like any other.
+	given := ""
+	if !isBrokenText(code) {
+		given = a.hashSecret(code)
+	}
+	if !constantTimeEqual(storedHash, given) {
 		whyChain("verify_email", []string{"code_valid"})
 		return jsonError("code_invalid", "Invalid verification code")
 	}
@@ -630,12 +659,19 @@ func (a *AuthSystem) ResendVerification(ctx context.Context, email string) jsonR
 	if a.email == nil {
 		return jsonError("email_unavailable", "No email sender is configured")
 	}
+	sentAnswer := jsonSuccess(map[string]interface{}{"status": "sent"})
+	// AUTH-20 (2026-12-18, Claude Code session f85a20fc): no account can hold an email that is not valid UTF-8, so it gets the
+	// unknown-email answer, without being counted (that would store it).
+	if isBrokenText(email) {
+		whyChain("resend_verification", []string{"email_valid:failed"})
+		return sentAnswer
+	}
 	now := a.now()
 	if !a.resends.hit(email, maxResendsPerHour, time.Hour, now) {
 		whyChain("resend_verification", []string{"rate_limit_email_1h:failed"})
 		return jsonError("too_many_requests", "Too many verification emails requested")
 	}
-	sent := jsonSuccess(map[string]interface{}{"status": "sent"})
+	sent := sentAnswer
 	var userID int64
 	var verifiedAt sql.NullString
 	err := a.db.QueryRowContext(ctx, `SELECT id, email_verified_at FROM users WHERE email = ?`, email).Scan(&userID, &verifiedAt)
@@ -691,6 +727,16 @@ func (a *AuthSystem) ResendVerification(ctx context.Context, email string) jsonR
 // always did, so an account stored under bcrypt's old silent cut still signs in.
 func (a *AuthSystem) Login(ctx context.Context, email, password, deviceID, ip string) jsonResponse {
 	decision := []string{}
+	// AUTH-20 (2026-12-18, Claude Code session f85a20fc): an email that is not valid UTF-8 can match no account; it is
+	// invalid_credentials and is not counted, since counting would store it. A password that is not valid UTF-8
+	// is compared as before: an account made before AUTH-20 may have been stored from those same bytes.
+	if isBrokenText(email) {
+		whyChain("login", []string{"email_valid:failed"})
+		return jsonError("invalid_credentials", "Invalid email or password")
+	}
+	if isBrokenText(deviceID) {
+		deviceID = "" // AUTH-20: the session is stored without a device id
+	}
 	rateKey := ip + "\x00" + strings.ToLower(email)
 	if a.loginFail.blocked(rateKey, maxLoginFails15m, a.now()) {
 		whyChain("login", []string{"rate_limit"})
@@ -801,6 +847,11 @@ func (a *AuthSystem) StartOAuth(ctx context.Context, provider string) (string, e
 // OAuth provider (network in production).
 // [2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP] spec d270fa3: keyed HMAC for stored secrets: secrets are now stored and compared as HMAC-SHA256 under AUTH_SECRET_KEY (was a plain SHA-256).
 func (a *AuthSystem) OAuthCallback(ctx context.Context, provider, code, state string) jsonResponse {
+	// AUTH-20 (2026-12-18, Claude Code session f85a20fc): a state that is not valid UTF-8 is never hashed.
+	if isBrokenText(state) {
+		whyChain("oauth_callback", []string{"state_valid"})
+		return jsonError("invalid_state", "OAuth state is missing, expired or already used")
+	}
 	res, err := a.db.ExecContext(ctx, `DELETE FROM oauth_states WHERE state_hash = ? AND provider = ? AND expires_at > ?`,
 		a.hashSecret(state), provider, a.now().UTC().Format(time.RFC3339))
 	if err != nil {
@@ -899,10 +950,14 @@ func (a *AuthSystem) MFAChallenge(ctx context.Context, challengeID, code string)
 	var expiresAt string
 	var secret sql.NullString
 	var tier string
+	lookup := "" // AUTH-20 (2026-12-18, Claude Code session f85a20fc): an id that is not valid UTF-8 is never hashed
+	if !isBrokenText(challengeID) {
+		lookup = a.hashSecret(challengeID)
+	}
 	err := a.db.QueryRowContext(ctx,
 		`SELECT vc.id, vc.user_id, vc.expires_at, u.mfa_secret, u.tier FROM verification_codes vc
 		 JOIN users u ON u.id = vc.user_id WHERE vc.type = 'mfa' AND vc.code_hash = ?`,
-		a.hashSecret(challengeID)).Scan(&rowID, &userID, &expiresAt, &secret, &tier)
+		lookup).Scan(&rowID, &userID, &expiresAt, &secret, &tier)
 	if err != nil || !secret.Valid || secret.String == "" {
 		whyChain("mfa_challenge", []string{"challenge_valid"})
 		return jsonError("invalid_code", "Challenge not found")
@@ -958,7 +1013,10 @@ func (a *AuthSystem) TokenRefresh(ctx context.Context, refreshToken string) json
 	decision := []string{}
 	var userID int64
 	var storedHash, expiresAt string
-	given := a.hashSecret(refreshToken)
+	given := "" // AUTH-20 (2026-12-18, Claude Code session f85a20fc): a token that is not valid UTF-8 is never hashed; "" matches no session
+	if !isBrokenText(refreshToken) {
+		given = a.hashSecret(refreshToken)
+	}
 	err := a.db.QueryRowContext(ctx,
 		`SELECT user_id, refresh_token_hash, expires_at FROM sessions WHERE refresh_token_hash = ?`,
 		given).Scan(&userID, &storedHash, &expiresAt)
@@ -1003,6 +1061,10 @@ func (a *AuthSystem) TokenRefresh(ctx context.Context, refreshToken string) json
 // secret and clock. Touches: SQLite (read).
 func (a *AuthSystem) VerifyAccessToken(ctx context.Context, tokenStr string) jsonResponse {
 	decision := []string{}
+	if isBrokenText(tokenStr) { // AUTH-20 (2026-12-18, Claude Code session f85a20fc)
+		whyChain("verify_access_token", []string{"signature_valid"})
+		return jsonError("invalid_token", "Signature verification failed")
+	}
 	parser := jwt.NewParser(jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired(),
 		jwt.WithTimeFunc(a.now))
 	claims := jwt.MapClaims{}

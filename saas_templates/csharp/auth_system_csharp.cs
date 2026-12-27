@@ -297,7 +297,9 @@ namespace AuthSystem
             if (ReadCounter(rateLimitKey) >= MaxSignupsPerIpPerDay)
                 return new { error = "too_many_signups_from_ip" };
 
-            if (normalizedEmail.Length == 0 || !normalizedEmail.Contains('@'))
+            // AUTH-20 (2026-12-18, Claude Code session c4cf3358): an email that is not valid Unicode is never looked up or
+            // stored.
+            if (normalizedEmail.Length == 0 || !normalizedEmail.Contains('@') || IsBrokenText(normalizedEmail))
                 return new { error = "invalid_email" };
 
             if (await _db.Users.AnyAsync(u => u.Email == normalizedEmail))
@@ -359,6 +361,10 @@ namespace AuthSystem
         public async Task<object> VerifyEmailAsync(string email, string code)
         {
             var normalizedEmail = (email ?? string.Empty).Trim().ToLowerInvariant();
+            // AUTH-20 (2026-12-18, Claude Code session c4cf3358): no account can hold an email that is not valid Unicode,
+            // so it gets the answer for an email with no account, without a lookup.
+            if (IsBrokenText(normalizedEmail))
+                return new { error = "invalid_request" };
             var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == normalizedEmail);
             if (user == null || user.EmailVerifiedAt.HasValue)
                 return new { error = "invalid_request" };
@@ -366,7 +372,9 @@ namespace AuthSystem
             var candidates = await _db.VerificationCodes
                 .Where(v => v.UserId == user.Id && v.Type == "email")
                 .ToListAsync();
-            var providedHash = code == null ? null : HashSecret(code);
+            // AUTH-20 (2026-12-18, Claude Code session c4cf3358): a code that is not valid Unicode is never hashed; it
+            // matches no code, so it is a counted wrong try like any other.
+            var providedHash = code == null || IsBrokenText(code) ? null : HashSecret(code);
             // Review finding 4525101240 (2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP): count the try in the database
             // first; compare only a code whose conditional increment succeeded.
             VerificationCode verification = null;
@@ -429,6 +437,13 @@ namespace AuthSystem
         public async Task<object> ResendVerificationAsync(string email)
         {
             var normalizedEmail = (email ?? string.Empty).Trim().ToLowerInvariant();
+            // AUTH-20 (2026-12-18, Claude Code session c4cf3358): no account can hold an email that is not valid Unicode,
+            // so it gets the unknown-email answer and nothing is sent; it is not counted, since counting would keep it.
+            if (IsBrokenText(normalizedEmail))
+            {
+                await LogWhyChainAsync("resend_verification", new[] { "email_valid:failed" });
+                return new { status = "sent" };
+            }
             if (!TryTakeCounter($"resend_email:{normalizedEmail}", MaxResendsPerHour, TimeSpan.FromHours(1)))
             {
                 await LogWhyChainAsync("resend_verification", new[] { "rate_limit_email_1h:failed" });
@@ -532,6 +547,16 @@ namespace AuthSystem
         public async Task<object> LoginAsync(string email, string password, string deviceId, string ip)
         {
             var normalizedEmail = (email ?? string.Empty).Trim().ToLowerInvariant();
+            // AUTH-20 (2026-12-18, Claude Code session c4cf3358): an email that is not valid Unicode can match no account:
+            // invalid_credentials before the rate limit, not counted (counting would keep it). A device id that is not
+            // valid Unicode is not stored: the session is stored without one.
+            if (IsBrokenText(normalizedEmail))
+            {
+                await LogWhyChainAsync("login", new[] { "email_valid:failed" });
+                return new { error = "invalid_credentials" };
+            }
+            if (IsBrokenText(deviceId))
+                deviceId = string.Empty;
             var rateLimitKey = $"login_failed:{ip}:{normalizedEmail}";
             if (ReadCounter(rateLimitKey) >= MaxFailedLoginsPer15Min)
             {
@@ -546,8 +571,11 @@ namespace AuthSystem
             // stored under BCrypt.Net's silent cut; refusing it here would lock that account out, and the library has
             // no way to redeem a reset. 2026-12-18, Claude Code session df5d15ac; changed the same day, Claude Code
             // session f85a20fc: it refused such passwords, which locked old accounts out (review of PR 25).
+            // AUTH-20 (2026-12-18, Claude Code session c4cf3358): a password that is not valid Unicode is a wrong password,
+            // counted like any other, without calling bcrypt: BCrypt.Net throws on it (its encoder is strict), so it
+            // crashed this flow, and no account can hold one (signup threw too). The AUTH-20 test proves the throw.
             if (user == null || user.Status != "verified" || string.IsNullOrEmpty(user.PasswordHash) ||
-                !BCrypt.Net.BCrypt.Verify(password ?? string.Empty, user.PasswordHash))
+                IsBrokenText(password) || !BCrypt.Net.BCrypt.Verify(password ?? string.Empty, user.PasswordHash))
             {
                 IncrementCounter(rateLimitKey, TimeSpan.FromMinutes(15));
                 await LogWhyChainAsync("login", new[] { "user_exists", "password_correct" });
@@ -618,7 +646,7 @@ namespace AuthSystem
         /// </summary>
         public async Task<object> OAuthCallbackAsync(string provider, string code, string state)
         {
-            if (string.IsNullOrEmpty(state))
+            if (string.IsNullOrEmpty(state) || IsBrokenText(state))   // AUTH-20 (2026-12-18, session c4cf3358): never hashed
                 return new { error = "invalid_state" };
             var stateHash = HashSecret(state);
             var stateVerification = await _db.VerificationCodes
@@ -675,7 +703,9 @@ namespace AuthSystem
         /// </summary>
         public async Task<object> MfaChallengeAsync(string challengeId, string totpCode)
         {
-            if (string.IsNullOrEmpty(challengeId))
+            // AUTH-20 (2026-12-18, Claude Code session c4cf3358): an id or code that is not valid Unicode is never hashed or
+            // compared: the id gets the unknown-challenge answer, the code is a counted wrong code.
+            if (string.IsNullOrEmpty(challengeId) || IsBrokenText(challengeId))
                 return new { error = "invalid_challenge" };
             var challengeHash = HashSecret(challengeId);
             var challenge = await _db.VerificationCodes
@@ -688,7 +718,7 @@ namespace AuthSystem
                 return new { error = "invalid_challenge" };
 
             var totp = new Totp(Base32Encoding.ToBytes(user.MfaSecret));
-            var verified = !string.IsNullOrEmpty(totpCode) &&
+            var verified = !string.IsNullOrEmpty(totpCode) && !IsBrokenText(totpCode) &&
                            totp.VerifyTotp(totpCode, out _, new VerificationWindow(1, 1));
             if (!verified)
             {
@@ -721,7 +751,7 @@ namespace AuthSystem
         /// </summary>
         public async Task<object> TokenRefreshAsync(string refreshToken)
         {
-            if (string.IsNullOrEmpty(refreshToken))
+            if (string.IsNullOrEmpty(refreshToken) || IsBrokenText(refreshToken))   // AUTH-20 (2026-12-18, session c4cf3358)
                 return new { error = "invalid_token" };
             // looked up by the token's HMAC-SHA256: equal hashes leak nothing about the token (2026-11-10, session_012zDydZCZ4AChqhEZ4oVtaP)
             var hash = HashRefreshToken(refreshToken);
@@ -754,7 +784,7 @@ namespace AuthSystem
         /// </summary>
         public async Task<object> VerifyAccessTokenAsync(string token)
         {
-            if (string.IsNullOrWhiteSpace(token))
+            if (string.IsNullOrWhiteSpace(token) || IsBrokenText(token))   // AUTH-20 (2026-12-18, session c4cf3358): never decoded
                 return new { error = "invalid_token" };
 
             var parameters = new TokenValidationParameters
@@ -873,6 +903,31 @@ namespace AuthSystem
         /// </summary>
         public string HashRefreshToken(string refreshToken) => HashSecret(refreshToken);
 
+        /// <summary>A UTF-8 encoder that throws on text that is not valid Unicode instead of replacing it (AUTH-20).</summary>
+        private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
+
+        /// <summary>
+        /// True when s is text that is not valid Unicode: it holds a surrogate without its partner (the JSON escape for
+        /// U+D800 decodes to one). BCrypt.Net encodes with a throwing UTF-8 encoder, so bcrypt would throw on it, and
+        /// Encoding.UTF8 silently turns it into U+FFFD, so the HMAC would hash something else. Such text is never hashed or
+        /// stored, and each flow answers it as it answers a wrong value. In: s, or null (false). Out: true or false.
+        /// Why: AUTH-20, the owner's "text that is not valid Unicode is never stored and never crashes a flow".
+        /// Added 2026-12-18, Claude Code session c4cf3358. Pure.
+        /// </summary>
+        private static bool IsBrokenText(string s)
+        {
+            if (s == null) return false;
+            try
+            {
+                StrictUtf8.GetByteCount(s);
+                return false;
+            }
+            catch (EncoderFallbackException)
+            {
+                return true;
+            }
+        }
+
         /// <summary>
         /// HMAC-SHA256(secretKey, secret) as lower-case hex for a secret (refresh token, email code, MFA challenge id,
         /// OAuth state): the only form in which any of them is stored (auth spec "Secrets at rest", AUTH-16). In: the
@@ -952,9 +1007,13 @@ namespace AuthSystem
         /// code units, so eight emoji are 8 characters (too_short), not 16.
         /// Changed 2026-12-18, Claude Code session df5d15ac (AUTH-19): too_long also covers a password of 64 characters
         /// or fewer that is over <see cref="PasswordMaxBytes"/> (72) bytes in UTF-8, the most bcrypt reads.
+        /// Changed 2026-12-18, Claude Code session c4cf3358 (AUTH-20): a password that is not valid Unicode
+        /// (<see cref="IsBrokenText"/>) is invalid_characters, checked before the others: bcrypt would throw on it, and an
+        /// unpaired surrogate counts 3 bytes here but 1 in Java, so a length check first would answer differently.
         /// </summary>
         private (bool Success, string Reason) ValidatePassword(string password, string email, string name)
         {
+            if (IsBrokenText(password)) return (false, "invalid_characters");
             var length = password.EnumerateRunes().Count();
             if (length < 15) return (false, "too_short");
             if (length > 64) return (false, "too_long");
